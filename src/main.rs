@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod daemon;
+mod log;
 mod app;
 mod bots;
 mod claude;
@@ -10,9 +12,15 @@ mod ssh;
 mod term;
 mod updater;
 mod voice;
+#[cfg(test)]
+mod unit_tests;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    log::install_panic_hook();
+    if args.get(1).map(|a| a == "daemon").unwrap_or(false) {
+        std::process::exit(daemon::run());
+    }
     if args.get(1).map(|a| a == "hook").unwrap_or(false) {
         std::process::exit(voice::hook_cli());
     }
@@ -36,7 +44,7 @@ mod tests {
     #[test]
     fn pty_runs_and_parses() {
         let ctx = egui::Context::default();
-        let t = crate::term::Term::spawn(
+        let t = crate::term::Term::spawn_local(
             "/bin/sh",
             &["-c".into(), "printf '\\033[31mhola\\033[0m tonycode'; echo $CLAUDE_CONFIG_DIR".into()],
             std::path::Path::new("/tmp"),

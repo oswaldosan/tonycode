@@ -96,14 +96,52 @@ fn nz(v: u16) -> std::num::NonZeroU16 {
     std::num::NonZeroU16::new(v.max(1)).unwrap()
 }
 
-pub struct Term {
-    pub parser: Arc<Mutex<vt100::Parser<Cb>>>,
-    writer: Box<dyn Write + Send>,
+/// A dónde van las teclas: PTY local o sesión del daemon.
+enum Sink {
+    Local(Box<dyn Write + Send>),
+    #[cfg(unix)]
+    Remote(std::os::unix::net::UnixStream),
+}
+
+impl Sink {
+    fn input(&mut self, b: &[u8]) {
+        match self {
+            Sink::Local(w) => {
+                let _ = w.write_all(b);
+                let _ = w.flush();
+            }
+            #[cfg(unix)]
+            Sink::Remote(s) => {
+                let _ = crate::daemon::write_frame(s, crate::daemon::INPUT, b);
+            }
+        }
+    }
+}
+
+/// Partes que solo existen cuando la PTY es local (sin daemon).
+struct LocalPty {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+/// Último tamaño usado: las sesiones que se reconectan arrancan con él.
+static LAST_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new((40 << 16) | 120);
+
+fn last_size() -> (u16, u16) {
+    let v = LAST_SIZE.load(Ordering::Relaxed);
+    ((v >> 16) as u16, (v & 0xFFFF) as u16)
+}
+
+pub struct Term {
+    pub parser: Arc<Mutex<vt100::Parser<Cb>>>,
+    sink: Arc<Mutex<Sink>>,
+    local: Option<LocalPty>,
     pub alive: Arc<AtomicBool>,
     pub last_output: Arc<Mutex<Instant>>,
     pub started: Instant,
+    /// true si la sesión ya existía en el daemon (se reconectó, no se lanzó de nuevo).
+    pub reattached: bool,
+    pub cwd: std::path::PathBuf,
     size: (u16, u16),
     scroll_acc: f32,
     sel: Option<((u16, u16), (u16, u16))>,
@@ -112,24 +150,161 @@ pub struct Term {
     preedit: String,
     /// Posición del cursor en pantalla (para ubicar la ventana del IME).
     pub last_cursor: Option<Rect>,
+    /// Cmd+C pedido: copiar la selección en el próximo frame.
+    want_copy: bool,
+    /// Archivo que se pidió abrir con Cmd+clic (la app lo abre en el editor).
+    pub clicked_link: Option<std::path::PathBuf>,
+    /// Búsqueda (Cmd+F).
+    pub search_open: bool,
+    pub search_focus: bool,
+    pub search: String,
+    /// Resultado actual: (línea absoluta, columna), total de resultados e índice.
+    search_cur: Option<(usize, usize)>,
+    search_max: usize,
+    pub search_hits: usize,
+    pub search_idx: usize,
 }
 
 impl Drop for Term {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // Local: la sesión muere con la ventana. Daemon: sigue viva en segundo plano.
+        if let Some(l) = &mut self.local {
+            let _ = l.child.kill();
+        }
+    }
+}
+
+/// Responde consultas que los programas le hacen a la terminal (posición del cursor,
+/// tipo de terminal, colores de fondo/texto). Sin respuesta, algunos esperan o adivinan mal.
+fn answer_queries(chunk: &[u8], parser: &Arc<Mutex<vt100::Parser<Cb>>>, sink: &Arc<Mutex<Sink>>) {
+    let has = |pat: &[u8]| chunk.windows(pat.len()).any(|w| w == pat);
+    let mut out: Vec<u8> = Vec::new();
+    if has(b"\x1b[6n") {
+        if let Ok(p) = parser.lock() {
+            let (r, c) = p.screen().cursor_position();
+            out.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+        }
+    }
+    if has(b"\x1b[c") || has(b"\x1b[0c") {
+        out.extend_from_slice(b"\x1b[?62;22c");
+    }
+    if has(b"\x1b[>c") || has(b"\x1b[>0c") {
+        out.extend_from_slice(b"\x1b[>1;10;0c");
+    }
+    let rgb = |v: u32| {
+        let (r, g, b) = ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        format!("rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}", r, r, g, g, b, b)
+    };
+    if has(b"\x1b]11;?") {
+        out.extend_from_slice(format!("\x1b]11;{}\x1b\\", rgb(theme().bg)).as_bytes());
+    }
+    if has(b"\x1b]10;?") {
+        out.extend_from_slice(format!("\x1b]10;{}\x1b\\", rgb(theme().fg)).as_bytes());
+    }
+    if !out.is_empty() {
+        if let Ok(mut s) = sink.lock() {
+            s.input(&out);
+        }
     }
 }
 
 impl Term {
-    pub fn spawn(
+    /// Abre (o se reconecta a) una sesión. Usa el daemon si está disponible; si no, PTY local.
+    /// `fresh`: si ya existe una sesión con esta clave en el daemon, la cierra y crea otra.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        key: &str,
         program: &str,
         args: &[String],
         cwd: &Path,
         env: &[(String, String)],
+        fresh: bool,
         ctx: egui::Context,
     ) -> Result<Self, String> {
+        #[cfg(unix)]
+        if let Some(s) = crate::daemon::connect() {
+            let (rows, cols) = last_size();
+            let req = crate::daemon::SpawnReq {
+                key: key.to_string(),
+                program: program.to_string(),
+                args: args.to_vec(),
+                cwd: cwd.to_string_lossy().to_string(),
+                env: env.to_vec(),
+                rows,
+                cols,
+                fresh,
+            };
+            let payload = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            return Self::remote(s, crate::daemon::SPAWN, &payload, cwd, ctx);
+        }
+        let _ = (key, fresh);
+        Self::spawn_local(program, args, cwd, env, ctx)
+    }
+
+    /// Se reconecta a una sesión que sigue viva en el daemon (al abrir la app).
+    #[cfg(unix)]
+    pub fn attach(key: &str, cwd: &Path, ctx: egui::Context) -> Option<Self> {
+        let s = std::os::unix::net::UnixStream::connect(crate::daemon::sock_path()).ok()?;
+        Self::remote(s, crate::daemon::ATTACH, key.as_bytes(), cwd, ctx).ok()
+    }
+
+    #[cfg(unix)]
+    fn remote(mut s: std::os::unix::net::UnixStream, kind: u8, payload: &[u8], cwd: &Path, ctx: egui::Context) -> Result<Self, String> {
+        use crate::daemon::{BACKLOG, ERR, EXITED, OK, OUTPUT, read_frame, write_frame};
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        write_frame(&mut s, kind, payload).map_err(|e| e.to_string())?;
+        let (t, d) = read_frame(&mut s).map_err(|e| e.to_string())?;
+        if t == ERR {
+            return Err(String::from_utf8_lossy(&d).to_string());
+        }
+        if t != OK {
+            return Err("respuesta inesperada del daemon".into());
+        }
+        let reattached = d == b"existed";
+        let _ = s.set_read_timeout(None);
+        let (rows, cols) = last_size();
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 5000, Cb { bell: false })));
+        let mut reader = s.try_clone().map_err(|e| e.to_string())?;
+        let sink = Arc::new(Mutex::new(Sink::Remote(s)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let last = Arc::new(Mutex::new(Instant::now()));
+        {
+            let (parser, sink, alive, last) = (parser.clone(), sink.clone(), alive.clone(), last.clone());
+            std::thread::spawn(move || {
+                while let Ok((t, d)) = read_frame(&mut reader) {
+                    match t {
+                        // historial: se repinta sin responder consultas viejas
+                        BACKLOG => {
+                            if let Ok(mut p) = parser.lock() {
+                                p.process(&d);
+                            }
+                            ctx.request_repaint();
+                        }
+                        OUTPUT => {
+                            if let Ok(mut p) = parser.lock() {
+                                p.process(&d);
+                            }
+                            answer_queries(&d, &parser, &sink);
+                            if let Ok(mut l) = last.lock() {
+                                *l = Instant::now();
+                            }
+                            ctx.request_repaint();
+                        }
+                        EXITED => break,
+                        _ => {}
+                    }
+                }
+                alive.store(false, Ordering::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+        Ok(Self::make(parser, sink, None, alive, last, reattached, cwd, (rows, cols)))
+    }
+
+    pub fn spawn_local(program: &str, args: &[String], cwd: &Path, env: &[(String, String)], ctx: egui::Context) -> Result<Self, String> {
+        let (rows, cols) = last_size();
         let pair = native_pty_system()
-            .openpty(PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
@@ -143,18 +318,12 @@ impl Term {
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
-            nz(30),
-            nz(100),
-            5000,
-            Cb { bell: false },
-        )));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 5000, Cb { bell: false })));
+        let sink = Arc::new(Mutex::new(Sink::Local(writer)));
         let alive = Arc::new(AtomicBool::new(true));
         let last = Arc::new(Mutex::new(Instant::now()));
         {
-            let parser = parser.clone();
-            let alive = alive.clone();
-            let last = last.clone();
+            let (parser, sink, alive, last) = (parser.clone(), sink.clone(), alive.clone(), last.clone());
             std::thread::spawn(move || {
                 let mut buf = [0u8; 16384];
                 loop {
@@ -164,6 +333,7 @@ impl Term {
                             if let Ok(mut p) = parser.lock() {
                                 p.process(&buf[..n]);
                             }
+                            answer_queries(&buf[..n], &parser, &sink);
                             if let Ok(mut l) = last.lock() {
                                 *l = Instant::now();
                             }
@@ -175,21 +345,50 @@ impl Term {
                 ctx.request_repaint();
             });
         }
-        Ok(Self {
+        let local = Some(LocalPty { master: pair.master, child });
+        Ok(Self::make(parser, sink, local, alive, last, false, cwd, (rows, cols)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        parser: Arc<Mutex<vt100::Parser<Cb>>>,
+        sink: Arc<Mutex<Sink>>,
+        local: Option<LocalPty>,
+        alive: Arc<AtomicBool>,
+        last_output: Arc<Mutex<Instant>>,
+        reattached: bool,
+        cwd: &Path,
+        size: (u16, u16),
+    ) -> Self {
+        Self {
             parser,
-            writer,
-            master: pair.master,
-            child,
+            sink,
+            local,
             alive,
-            last_output: last,
-            started: Instant::now(),
-            size: (30, 100),
+            last_output,
+            started: if reattached { Instant::now() - std::time::Duration::from_secs(60) } else { Instant::now() },
+            reattached,
+            cwd: cwd.to_path_buf(),
+            size,
             scroll_acc: 0.0,
             sel: None,
             copied_at: None,
             preedit: String::new(),
             last_cursor: None,
-        })
+            want_copy: false,
+            clicked_link: None,
+            search_open: false,
+            search_focus: false,
+            search: String::new(),
+            search_cur: None,
+            search_max: 0,
+            search_hits: 0,
+            search_idx: 0,
+        }
+    }
+
+    pub fn is_daemon(&self) -> bool {
+        self.local.is_none()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -201,8 +400,9 @@ impl Term {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        if let Ok(mut s) = self.sink.lock() {
+            s.input(bytes);
+        }
     }
 
     /// Pega texto respetando el modo "bracketed paste" del programa.
@@ -219,9 +419,18 @@ impl Term {
         self.write(&out);
     }
 
-    #[allow(dead_code)]
+    /// Termina la sesión (local o en el daemon).
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        if let Some(l) = &mut self.local {
+            let _ = l.child.kill();
+            return;
+        }
+        #[cfg(unix)]
+        if let Ok(mut s) = self.sink.lock() {
+            if let Sink::Remote(st) = &mut *s {
+                let _ = crate::daemon::write_frame(st, crate::daemon::KILL, b"");
+            }
+        }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -229,7 +438,21 @@ impl Term {
             return;
         }
         self.size = (rows, cols);
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        LAST_SIZE.store(((rows as u32) << 16) | cols as u32, Ordering::Relaxed);
+        match &self.local {
+            Some(l) => {
+                let _ = l.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            }
+            None => {
+                #[cfg(unix)]
+                if let Ok(mut s) = self.sink.lock() {
+                    if let Sink::Remote(st) = &mut *s {
+                        let d = serde_json::to_vec(&(rows, cols)).unwrap_or_default();
+                        let _ = crate::daemon::write_frame(st, crate::daemon::RESIZE, &d);
+                    }
+                }
+            }
+        }
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(nz(rows), nz(cols));
         }
@@ -247,6 +470,77 @@ impl Term {
             b
         } else {
             false
+        }
+    }
+
+    /// Todas las líneas (historial + pantalla). Devuelve también el máximo de scrollback.
+    fn all_lines(&self) -> (Vec<String>, usize) {
+        let Ok(mut p) = self.parser.lock() else { return (vec![], 0) };
+        let orig = p.screen().scrollback();
+        let (rows, cols) = p.screen().size();
+        let (rows, cols) = (rows.get(), cols.get());
+        p.screen_mut().set_scrollback(usize::MAX);
+        let max = p.screen().scrollback();
+        let mut out = vec![String::new(); max + rows as usize];
+        let mut off = max;
+        loop {
+            p.screen_mut().set_scrollback(off);
+            for (i, line) in p.screen().rows(0, cols).enumerate() {
+                let abs = max - off + i;
+                if abs < out.len() {
+                    out[abs] = line;
+                }
+            }
+            if off == 0 {
+                break;
+            }
+            off = off.saturating_sub(rows as usize);
+        }
+        p.screen_mut().set_scrollback(orig);
+        (out, max)
+    }
+
+    /// Busca `self.search` y salta al siguiente (o anterior) resultado.
+    pub fn search_step(&mut self, forward: bool) {
+        let q = self.search.to_lowercase();
+        if q.is_empty() {
+            self.search_cur = None;
+            self.search_hits = 0;
+            return;
+        }
+        let (lines, max) = self.all_lines();
+        let hits = find_all(&lines, &q);
+        self.search_max = max;
+        self.search_hits = hits.len();
+        if hits.is_empty() {
+            self.search_cur = None;
+            return;
+        }
+        // Por defecto se busca desde abajo (lo más reciente) hacia arriba.
+        let i = match self.search_cur {
+            None => hits.len() - 1,
+            Some(cur) => match hits.iter().position(|h| *h == cur) {
+                Some(i) if forward => if i == 0 { hits.len() - 1 } else { i - 1 },
+                Some(i) => (i + 1) % hits.len(),
+                None => hits.iter().rposition(|h| *h <= cur).unwrap_or(hits.len() - 1),
+            },
+        };
+        self.search_idx = hits.len() - i;
+        let (line, _) = hits[i];
+        self.search_cur = Some(hits[i]);
+        let rows = self.size.0 as usize;
+        let off = (max as i64 - line as i64 + rows as i64 / 2).clamp(0, max as i64) as usize;
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(off);
+        }
+    }
+
+    pub fn search_close(&mut self) {
+        self.search_open = false;
+        self.search_cur = None;
+        self.search_hits = 0;
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(0);
         }
     }
 
@@ -383,6 +677,29 @@ impl Term {
             }
         } else if resp.clicked() {
             self.sel = None;
+            if ui.input(|i| i.modifiers.command) {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let (r, c) = to_cell(p);
+                    if let Some(link) = self.link_at(r, c, cols) {
+                        match link {
+                            Link::Url(u) => open_url(&u),
+                            Link::File(f) => self.clicked_link = Some(f),
+                        }
+                    }
+                }
+            }
+        }
+        // Cmd sobre un link: manito.
+        if resp.hovered() && ui.input(|i| i.modifiers.command) {
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                let (r, c) = to_cell(p);
+                if self.link_at(r, c, cols).is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+        if std::mem::take(&mut self.want_copy) && self.sel.is_some() {
+            copy_now = true;
         }
         if copy_now {
             if let Some(t) = self.selected_text(cols) {
@@ -469,6 +786,18 @@ impl Term {
                     painter.rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(sc.r(), sc.g(), sc.b(), 80));
                 }
             }
+            // resultados de búsqueda
+            if self.search_open && !self.search.is_empty() {
+                let q = self.search.to_lowercase();
+                let line = s.contents_between(r, 0, r, cols).to_lowercase();
+                let abs = (self.search_max as i64 - s.scrollback() as i64 + r as i64).max(0) as usize;
+                for col in find_in_line(&line, &q) {
+                    let cur = self.search_cur == Some((abs, col));
+                    let rr = Rect::from_min_size(pos2(origin.x + col as f32 * cw, y), vec2(q.chars().count() as f32 * cw, rh));
+                    let c = if cur { Color32::from_rgba_unmultiplied(255, 150, 40, 140) } else { Color32::from_rgba_unmultiplied(250, 210, 80, 70) };
+                    painter.rect_filled(rr, 2.0, c);
+                }
+            }
         }
         if !s.hide_cursor() && s.scrollback() == 0 {
             let (cr, cc) = s.cursor_position();
@@ -522,6 +851,12 @@ impl Term {
         resp
     }
 
+    fn link_at(&self, r: u16, c: u16, cols: u16) -> Option<Link> {
+        let line = self.parser.lock().ok()?.screen().contents_between(r, 0, r, cols);
+        let tok = token_at(&line, c as usize)?;
+        classify(&tok, &self.cwd)
+    }
+
     fn selected_text(&self, cols: u16) -> Option<String> {
         let (a, b) = self.sel?;
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
@@ -555,6 +890,8 @@ impl Term {
                         out.extend_from_slice(t.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
                     }
                 }
+                // Con texto seleccionado, copiar copia; si no, Ctrl+C (fuera de macOS).
+                Event::Copy if self.sel.is_some() => self.want_copy = true,
                 #[cfg(not(target_os = "macos"))]
                 Event::Copy => out.push(3),
                 #[cfg(not(target_os = "macos"))]
@@ -585,7 +922,88 @@ impl Term {
     }
 }
 
-fn key_bytes(k: Key, m: Modifiers, app: bool) -> Option<Vec<u8>> {
+pub enum Link {
+    Url(String),
+    File(std::path::PathBuf),
+}
+
+/// Palabra (sin espacios ni delimitadores) que está en la columna `col` de la línea.
+pub fn token_at(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let is_tok = |ch: char| !(ch.is_whitespace() || "│|\"'()[]{}<>,;`".contains(ch));
+    if col >= chars.len() || !is_tok(chars[col]) {
+        return None;
+    }
+    let mut a = col;
+    while a > 0 && is_tok(chars[a - 1]) {
+        a -= 1;
+    }
+    let mut b = col;
+    while b + 1 < chars.len() && is_tok(chars[b + 1]) {
+        b += 1;
+    }
+    let t: String = chars[a..=b].iter().collect();
+    let t = t.trim_end_matches(['.', ':', ',', '!', '?']).to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// URL o archivo existente (relativo a `cwd`, acepta sufijos `:línea:col`).
+pub fn classify(tok: &str, cwd: &std::path::Path) -> Option<Link> {
+    if tok.starts_with("http://") || tok.starts_with("https://") {
+        return Some(Link::Url(tok.to_string()));
+    }
+    let mut t = tok.strip_prefix("file://").unwrap_or(tok).to_string();
+    for _ in 0..2 {
+        if let Some(i) = t.rfind(':') {
+            if !t[i + 1..].is_empty() && t[i + 1..].chars().all(|c| c.is_ascii_digit()) {
+                t.truncate(i);
+            }
+        }
+    }
+    let p = if let Some(rest) = t.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else {
+        let p = std::path::PathBuf::from(&t);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
+    p.is_file().then_some(Link::File(p))
+}
+
+pub fn open_url(u: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(u).spawn();
+}
+
+/// Posiciones (en caracteres) donde aparece `q` en `line` (ambos ya en minúsculas).
+pub fn find_in_line(line: &str, q: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if q.is_empty() {
+        return out;
+    }
+    let mut start = 0;
+    while let Some(i) = line[start..].find(q) {
+        let bi = start + i;
+        out.push(line[..bi].chars().count());
+        start = bi + q.len().max(1);
+        if start >= line.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Todos los resultados (línea, columna) en orden.
+pub fn find_all(lines: &[String], q: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        for c in find_in_line(&l.to_lowercase(), q) {
+            out.push((i, c));
+        }
+    }
+    out
+}
+
+pub fn key_bytes(k: Key, m: Modifiers, app: bool) -> Option<Vec<u8>> {
     if m.mac_cmd {
         return None;
     }

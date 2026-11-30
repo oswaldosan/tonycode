@@ -22,6 +22,15 @@ pub struct ChatCfg {
     /// Prompt inicial pendiente (se envía al arrancar la sesión nueva).
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// "shell" para una terminal normal del proyecto (sin Claude).
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl ChatCfg {
+    pub fn is_shell(&self) -> bool {
+        self.kind.as_deref() == Some("shell")
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]

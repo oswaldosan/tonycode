@@ -53,6 +53,12 @@ struct ChatRt {
     branch_at: Option<Instant>,
     err: Option<String>,
     last_summary: Option<String>,
+    /// Último estado reportado por los hooks de Claude y cuándo llegó.
+    hooked: Option<(St, Instant)>,
+    /// PR de la rama del chat (si hay) y cuándo se revisó.
+    pr: Option<git::Pr>,
+    pr_at: Option<Instant>,
+    pr_busy: bool,
 }
 
 impl ChatRt {
@@ -62,6 +68,54 @@ impl ChatRt {
     fn attention(&self) -> bool {
         self.st() == St::Needs || self.review
     }
+}
+
+/// Barra de búsqueda (Cmd+F) arriba a la derecha de la terminal.
+fn search_bar(ctx: &egui::Context, key: &str, rect: egui::Rect, t: &mut Term) {
+    let w = 330.0;
+    egui::Area::new(egui::Id::new(("search", key)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(rect.max.x - w - 34.0, rect.min.y + 8.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(0x23, 0x26, 0x2C))
+                .stroke(egui::Stroke::new(1.0_f32, LINE))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        let te = ui.add(egui::TextEdit::singleline(&mut t.search).hint_text(tr("Buscar en la terminal", "Search terminal")).desired_width(170.0));
+                        if std::mem::take(&mut t.search_focus) {
+                            te.request_focus();
+                        }
+                        if te.changed() {
+                            t.search_step(true);
+                        }
+                        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if enter {
+                            let back = ui.input(|i| i.modifiers.shift);
+                            t.search_step(!back);
+                            te.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            t.search_close();
+                            return;
+                        }
+                        let info = if t.search.is_empty() { String::new() } else if t.search_hits == 0 { tr("sin resultados", "no results").into() } else { format!("{}/{}", t.search_idx, t.search_hits) };
+                        ui.label(RichText::new(info).small().color(MUTED));
+                        if ui.small_button("↑").clicked() {
+                            t.search_step(true);
+                        }
+                        if ui.small_button("↓").clicked() {
+                            t.search_step(false);
+                        }
+                        if ui.small_button("✕").clicked() {
+                            t.search_close();
+                        }
+                    });
+                });
+        });
 }
 
 /// Flechita de expandir/colapsar.
@@ -127,6 +181,12 @@ enum Act {
     SelectProject(String),
     SelectChat(String),
     NewChat(String),
+    NewShell(String),
+    CreatePr(String),
+    OpenPr(String),
+    CheckPr(String),
+    Cleanup(String),
+    ConfirmCleanup(String),
     Move(usize, usize, i32),
     MoveToGroup(String, usize),
     RemoveProject(String),
@@ -141,6 +201,7 @@ enum Act {
     Rename(String, String),
     SetGh(String),
     OpenFile(PathBuf),
+    OpenLink(PathBuf),
     RefreshDiff,
     Commit,
     Revert,
@@ -197,6 +258,10 @@ pub struct App {
     commit_msg: String,
     confirm_revert: bool,
     rename: Option<(String, String)>,
+    /// Chat cuyo worktree se quiere limpiar (confirmación).
+    cleanup: Option<String>,
+    /// Resultados de tareas en segundo plano (PRs): (chat, pr, mensaje).
+    bg: Arc<Mutex<Vec<(String, Option<git::Pr>, Option<String>)>>>,
     new_group: Option<String>,
     toast: Option<(String, Instant)>,
     gh_hosts: Vec<ssh::GhHost>,
@@ -225,6 +290,8 @@ impl App {
         let font_name = setup_fonts(&cc.egui_ctx, &cfg0.term_font);
         term::set_theme(&cfg0.term_theme);
         setup_style(&cc.egui_ctx);
+        crate::log::log(format!("tonycode {} {} iniciado", env!("CARGO_PKG_VERSION"), updater::short_commit()));
+        crate::daemon::ensure_fresh();
         let cfg = Config::load();
         crate::i18n::set_lang(&cfg.lang);
         cfg.save();
@@ -251,6 +318,8 @@ impl App {
             commit_msg: String::new(),
             confirm_revert: false,
             rename: None,
+            cleanup: None,
+            bg: Arc::new(Mutex::new(Vec::new())),
             new_group: None,
             toast: None,
             gh_hosts: ssh::github_hosts(),
@@ -272,12 +341,38 @@ impl App {
             last_events: Instant::now(),
         };
         updater::spawn_checker(app.upd.clone(), cc.egui_ctx.clone());
+        app.reattach_sessions(&cc.egui_ctx);
         if let Some(id) = last {
             if app.cfg.find_chat(&id).is_some() {
                 app.apply(Act::SelectChat(id), &cc.egui_ctx);
             }
         }
         app
+    }
+
+    /// Se reconecta a las sesiones que siguieron vivas en el daemon mientras la app estaba cerrada.
+    fn reattach_sessions(&mut self, ctx: &egui::Context) {
+        #[cfg(unix)]
+        for key in crate::daemon::list() {
+            let cwd = if let Some((p, c)) = self.cfg.find_chat(&key) {
+                Self::chat_cwd(p, c)
+            } else if let Some(b) = self.cfg.bot(&key) {
+                b.dir()
+            } else {
+                continue;
+            };
+            if let Some(t) = Term::attach(&key, &cwd, ctx.clone()) {
+                let rt = self.rt.entry(key.clone()).or_default();
+                rt.term = Some(t);
+                rt.st = Some(St::Idle);
+            }
+        }
+        let n = self.rt.values().filter(|r| r.term.is_some()).count();
+        if n > 0 {
+            crate::log::log(format!("reconectado a {n} sesiones vivas"));
+            self.toast(trf!("Reconectado a {n} sesiones que siguieron trabajando", "Reconnected to {n} sessions that kept working"));
+        }
+        let _ = ctx;
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -314,6 +409,7 @@ impl App {
         sid: String,
         prompt: Option<String>,
         extra_env: Vec<(String, String)>,
+        fresh: bool,
         ctx: &egui::Context,
     ) -> bool {
         let exists = claude::session_path(&acct_dir, &cwd, &sid).exists();
@@ -328,14 +424,17 @@ impl App {
                 prompt_file = Some(f);
             }
         }
-        // Modo voz: hooks (Stop / permiso) y pedirle a Claude una línea "Resumen:" al final.
-        let voice_files = if self.cfg.voice_enabled { voice::prepare_files(crate::i18n::en()) } else { None };
+        // Hooks siempre (estado exacto). En modo voz además se pide una línea "Resumen:" al final.
         let mut extra: Vec<String> = Vec::new();
-        if let Some((settings, append)) = &voice_files {
+        if let Some(settings) = voice::hook_settings() {
             extra.push("--settings".into());
             extra.push(settings.to_string_lossy().to_string());
-            extra.push("--append-system-prompt-file".into());
-            extra.push(append.to_string_lossy().to_string());
+        }
+        if self.cfg.voice_enabled {
+            if let Some(append) = voice::append_prompt(crate::i18n::en()) {
+                extra.push("--append-system-prompt-file".into());
+                extra.push(append.to_string_lossy().to_string());
+            }
         }
         let (prog, args) = if self.cfg.login_shell {
             let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -365,14 +464,18 @@ impl App {
             rt.err = Some(trf!("La carpeta no existe: {}", "Folder does not exist: {}", cwd.display()));
             return false;
         }
-        match Term::spawn(&prog, &args, &cwd, &env, ctx.clone()) {
+        match Term::open(key, &prog, &args, &cwd, &env, fresh, ctx.clone()) {
             Ok(t) => {
+                let reattached = t.reattached;
                 rt.term = Some(t);
-                rt.st = Some(St::Running);
+                rt.hooked = None;
+                rt.st = Some(if reattached { St::Idle } else { St::Running });
                 rt.err = None;
-                true
+                // Si ya existía (sigue viva en segundo plano) no se le manda de nuevo el prompt inicial.
+                !reattached
             }
             Err(e) => {
+                crate::log::log(format!("no pude iniciar la sesión {key}: {e}"));
                 rt.err = Some(e);
                 false
             }
@@ -380,13 +483,31 @@ impl App {
     }
 
     fn start_chat(&mut self, id: &str, ctx: &egui::Context) {
+        self.start_chat_ex(id, false, ctx);
+    }
+
+    fn start_chat_ex(&mut self, id: &str, fresh: bool, ctx: &egui::Context) {
         let Some((p, c)) = self.cfg.find_chat(id) else { return };
         let cwd = Self::chat_cwd(p, c);
+        if c.is_shell() {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let env = vec![("TONYCODE_CHAT".to_string(), id.to_string())];
+            let rt = self.rt.entry(id.to_string()).or_default();
+            match Term::open(id, &sh, &["-l".to_string()], &cwd, &env, fresh, ctx.clone()) {
+                Ok(t) => {
+                    rt.term = Some(t);
+                    rt.st = Some(St::Idle);
+                    rt.err = None;
+                }
+                Err(e) => rt.err = Some(e),
+            }
+            return;
+        }
         let acct_dir = self.cfg.account_dir(&p.account);
         let sid = c.session_id.clone();
         let prompt = c.initial_prompt.clone();
         let had_prompt = prompt.is_some();
-        if self.spawn_claude(id, cwd, acct_dir, sid, prompt, vec![], ctx) && had_prompt {
+        if self.spawn_claude(id, cwd, acct_dir, sid, prompt, vec![], fresh, ctx) && had_prompt {
             for g in &mut self.cfg.groups {
                 for p in &mut g.projects {
                     if let Some(c) = p.chats.iter_mut().find(|c| c.id == id) {
@@ -399,11 +520,15 @@ impl App {
     }
 
     fn start_bot(&mut self, id: &str, ctx: &egui::Context) {
+        self.start_bot_ex(id, false, ctx);
+    }
+
+    fn start_bot_ex(&mut self, id: &str, fresh: bool, ctx: &egui::Context) {
         let Some(bot) = self.cfg.bot(id).cloned() else { return };
         match bots::prepare(&self.cfg, &bot) {
             Ok(dir) => {
                 let acct = self.cfg.account_dir(&bot.account);
-                self.spawn_claude(id, dir, acct, bot.session_id.clone(), None, vec![("TONYCODE_BOT".into(), bot.id.clone())], ctx);
+                self.spawn_claude(id, dir, acct, bot.session_id.clone(), None, vec![("TONYCODE_BOT".into(), bot.id.clone())], fresh, ctx);
             }
             Err(e) => self.rt.entry(id.to_string()).or_default().err = Some(trf!("No pude preparar la carpeta del bot: {e}", "Could not prepare the bot folder: {e}")),
         }
@@ -444,7 +569,10 @@ impl App {
                         chat.worktree = Some(config::short(&wtp));
                         chat.branch = Some(branch);
                     }
-                    Err(e) => self.toast(trf!("Sin worktree: {e}", "No worktree: {e}")),
+                    Err(e) => {
+                    crate::log::log(format!("worktree: {e}"));
+                    self.toast(trf!("Sin worktree: {e}", "No worktree: {e}"));
+                },
                 }
             } else {
                 self.toast(tr("La carpeta no es un repo git: chat sin worktree", "Folder is not a git repo: chat without worktree"));
@@ -602,7 +730,41 @@ impl App {
                 || text.contains("Would you like to proceed")
                 || text.contains("❯ 1. Yes");
             let running = t.idle_secs() < 2.5;
-            let new = if needs { St::Needs } else if running { St::Running } else { St::Idle };
+            let new = match rt.hooked {
+                // Con hooks: el estado viene de Claude; la pantalla solo corrige casos raros.
+                Some((St::Running, _)) => {
+                    if needs {
+                        St::Needs
+                    } else if t.idle_secs() > 30.0 {
+                        St::Idle
+                    } else {
+                        St::Running
+                    }
+                }
+                Some((St::Idle, _)) => {
+                    if needs {
+                        St::Needs
+                    } else {
+                        St::Idle
+                    }
+                }
+                Some((St::Needs, at)) => {
+                    if !needs && running && at.elapsed().as_secs() > 3 {
+                        St::Running
+                    } else {
+                        St::Needs
+                    }
+                }
+                _ => {
+                    if needs {
+                        St::Needs
+                    } else if running {
+                        St::Running
+                    } else {
+                        St::Idle
+                    }
+                }
+            };
             let active = self.chat.as_deref() == Some(id.as_str()) || self.bot.as_deref() == Some(id.as_str());
             let old = rt.st();
             let name = self
@@ -611,6 +773,13 @@ impl App {
                 .map(|(p, c)| format!("{} / {}", p.name, c.name))
                 .or_else(|| self.cfg.bot(id).map(|b| b.name.clone()))
                 .unwrap_or_default();
+            let shell = self.cfg.find_chat(id).map(|(_, c)| c.is_shell()).unwrap_or(false);
+            if shell {
+                // Una terminal normal no "termina" ni pide permiso: sin avisos.
+                rt.st = Some(if running { St::Running } else { St::Idle });
+                rt.review = false;
+                continue;
+            }
             if active && focused {
                 rt.review = false;
             } else {
@@ -662,6 +831,12 @@ impl App {
     }
 
     fn grab_term_input(&mut self, ctx: &egui::Context) {
+        // Esc con la búsqueda abierta la cierra (no se manda a la terminal).
+        if let Some(t) = self.active_key().and_then(|k| self.rt.get_mut(&k)).and_then(|r| r.term.as_mut()) {
+            if t.search_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                t.search_close();
+            }
+        }
         if !self.term_owns_keys(ctx) {
             return;
         }
@@ -671,8 +846,9 @@ impl App {
             for e in i.events.drain(..) {
                 match &e {
                     egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => take.push(e),
+                    egui::Event::Copy => take.push(e),
                     #[cfg(not(target_os = "macos"))]
-                    egui::Event::Copy | egui::Event::Cut => take.push(e),
+                    egui::Event::Cut => take.push(e),
                     egui::Event::Key { modifiers, .. } if !modifiers.mac_cmd => take.push(e),
                     _ => keep.push(e),
                 }
@@ -707,12 +883,15 @@ impl App {
 
     fn start_update(&mut self, ctx: &egui::Context) {
         let (prog, args) = updater::update_command();
-        match Term::spawn(&prog, &args, &updater::source_dir(), &[], ctx.clone()) {
+        match Term::spawn_local(&prog, &args, &updater::source_dir(), &[], ctx.clone()) {
             Ok(t) => {
                 self.upd_term = Some(t);
                 self.upd_open = true;
             }
-            Err(e) => self.toast(trf!("No se pudo iniciar la actualización: {e}", "Could not start the update: {e}")),
+            Err(e) => {
+                    crate::log::log(format!("update: {e}"));
+                    self.toast(trf!("No se pudo iniciar la actualización: {e}", "Could not start the update: {e}"));
+                },
         }
     }
 
@@ -728,7 +907,10 @@ impl App {
             Upd::Available(_) => self.start_update(ctx),
             Upd::UpToDate => self.toast(trf!("Ya tienes la última versión ({})", "You already have the latest version ({})", updater::short_commit())),
             Upd::NoRepo => self.toast(tr("Esta instalación no viene de un clon git: clona el repo en ~/tonycode y corre install.sh", "This install is not from a git clone: clone the repo into ~/tonycode and run install.sh")),
-            Upd::Error(e) => self.toast(trf!("No se pudo buscar actualizaciones: {e}", "Could not check for updates: {e}")),
+            Upd::Error(e) => {
+                    crate::log::log(format!("check: {e}"));
+                    self.toast(trf!("No se pudo buscar actualizaciones: {e}", "Could not check for updates: {e}"));
+                },
             Upd::Unknown => {}
         }
     }
@@ -780,6 +962,17 @@ impl App {
                 .or_else(|| self.cfg.bot(&ev.chat).map(|b| b.name.clone()))
                 .unwrap_or_default();
             let active = self.chat.as_deref() == Some(ev.chat.as_str()) || self.bot.as_deref() == Some(ev.chat.as_str());
+            if let Some(rt) = self.rt.get_mut(&ev.chat) {
+                let st = match ev.event.as_str() {
+                    "UserPromptSubmit" | "PostToolUse" => Some(St::Running),
+                    "Stop" => Some(St::Idle),
+                    "Notification" => Some(St::Needs),
+                    _ => None,
+                };
+                if let Some(st) = st {
+                    rt.hooked = Some((st, Instant::now()));
+                }
+            }
             match ev.event.as_str() {
                 "Stop" => {
                     let summary = voice::spoken_summary(&ev.text);
@@ -837,6 +1030,42 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Minus)) {
             acts.push(Act::SetTermSize(self.cfg.term_size - 1.0));
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            if let Some(t) = self.active_key().and_then(|k| self.rt.get_mut(&k)).and_then(|r| r.term.as_mut()) {
+                if t.search_open {
+                    t.search_close();
+                } else {
+                    t.search_open = true;
+                    t.search_focus = true;
+                }
+            }
+        }
+        // Cmd+1..9: n-ésimo chat del proyecto actual.
+        let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (n, k) in nums.iter().enumerate() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, *k)) {
+                let id = self.project.as_ref().and_then(|p| self.cfg.find_project(p)).and_then(|(g, i)| self.cfg.groups[g].projects[i].chats.get(n)).map(|c| c.id.clone());
+                if let Some(id) = id {
+                    acts.push(Act::SelectChat(id));
+                }
+            }
+        }
+        // Cmd+Shift+[ / ]: chat anterior / siguiente (de todos los proyectos).
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        let prev = ctx.input_mut(|i| i.consume_key(cs, Key::OpenBracket) || i.consume_key(cs, Key::OpenCurlyBracket));
+        let next = ctx.input_mut(|i| i.consume_key(cs, Key::CloseBracket) || i.consume_key(cs, Key::CloseCurlyBracket));
+        if prev || next {
+            let all: Vec<String> = self.cfg.groups.iter().flat_map(|g| g.projects.iter()).flat_map(|p| p.chats.iter().map(|c| c.id.clone())).collect();
+            if !all.is_empty() {
+                let cur = self.chat.as_ref().and_then(|c| all.iter().position(|x| x == c));
+                let i = match cur {
+                    Some(i) if next => (i + 1) % all.len(),
+                    Some(i) => (i + all.len() - 1) % all.len(),
+                    None => 0,
+                };
+                acts.push(Act::SelectChat(all[i].clone()));
+            }
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
             if let Some(p) = self.project.clone() {
                 acts.push(Act::NewChat(p));
@@ -855,6 +1084,91 @@ impl App {
                 Err(e) => self.toast(trf!("No se pudo guardar: {e}", "Could not save: {e}")),
             }
         }
+    }
+
+    /// Revisa o crea el PR de una rama en segundo plano.
+    fn spawn_pr(&mut self, id: String, cwd: PathBuf, branch: String, create: bool, ctx: &egui::Context) {
+        let rt = self.rt.entry(id.clone()).or_default();
+        if rt.pr_busy {
+            return;
+        }
+        rt.pr_busy = true;
+        rt.pr_at = Some(Instant::now());
+        let bg = self.bg.clone();
+        let c2 = ctx.clone();
+        std::thread::spawn(move || {
+            let mut msg = None;
+            if create {
+                let cmd = format!("git push -u origin {b} && gh pr create --fill --head {b}", b = git::q(&branch));
+                match git::sh(&cwd, &cmd) {
+                    Ok(_) => msg = Some(tr("PR creado", "PR created").to_string()),
+                    Err(e) => {
+                        crate::log::log(format!("crear PR {branch}: {e}"));
+                        msg = Some(trf!("No se pudo crear el PR: {e}", "Could not create the PR: {e}"));
+                    }
+                }
+            }
+            let pr = git::pr_status(&cwd, &branch);
+            if let Ok(mut v) = bg.lock() {
+                v.push((id, pr, msg));
+            }
+            c2.request_repaint();
+        });
+    }
+
+    /// Estado del PR del chat activo cada 2 minutos.
+    fn pr_poll(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.chat.clone() else { return };
+        let Some((_, c)) = self.cfg.find_chat(&id) else { return };
+        if c.branch.is_none() {
+            return;
+        }
+        let due = self.rt.get(&id).and_then(|r| r.pr_at).map(|t| t.elapsed().as_secs() > 120).unwrap_or(true);
+        if due {
+            self.apply(Act::CheckPr(id), ctx);
+        }
+    }
+
+    fn drain_bg(&mut self) {
+        let items: Vec<_> = self.bg.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+        for (id, pr, msg) in items {
+            let rt = self.rt.entry(id).or_default();
+            rt.pr_busy = false;
+            rt.pr = pr;
+            if let Some(m) = msg {
+                self.toast(m);
+            }
+        }
+    }
+
+    /// Texto para pegar en un reporte de bug: versión, sistema, daemon, sesiones y el final del log.
+    fn diagnostics(&self) -> String {
+        let os = std::process::Command::new("sw_vers")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|_| std::env::consts::OS.to_string());
+        let daemon = match crate::daemon::hello() {
+            Some(h) => format!("{} proto {} ({} sesiones)", h.version, h.proto, h.sessions),
+            None => "no corre".into(),
+        };
+        let chats: usize = self.cfg.groups.iter().flat_map(|g| g.projects.iter()).map(|p| p.chats.len()).sum();
+        let live = self.rt.values().filter(|r| r.term.as_ref().map(|t| t.is_alive()).unwrap_or(false)).count();
+        format!(
+            "tonycode {} ({})\nsistema: {os} {}\ndaemon: {daemon}\nproyectos: {} · chats: {chats} · bots: {} · sesiones vivas: {live}\nvoz: {} · idioma: {}\n\n--- log ---\n{}",
+            env!("CARGO_PKG_VERSION"),
+            updater::BUILT_COMMIT,
+            std::env::consts::ARCH,
+            self.cfg.groups.iter().map(|g| g.projects.len()).sum::<usize>(),
+            self.cfg.bots.len(),
+            self.cfg.voice_enabled,
+            self.cfg.lang,
+            crate::log::tail(80)
+        )
+    }
+
+    /// Chat o bot que se está viendo.
+    fn active_key(&self) -> Option<String> {
+        self.bot.clone().or_else(|| self.chat.clone())
     }
 
     fn apply(&mut self, act: Act, ctx: &egui::Context) {
@@ -898,6 +1212,78 @@ impl App {
                     self.start_chat(&id, ctx);
                 }
             }
+            Act::CreatePr(id) => {
+                let Some((p, c)) = self.cfg.find_chat(&id) else { return };
+                let (Some(branch), cwd) = (c.branch.clone(), Self::chat_cwd(p, c)) else {
+                    self.toast(tr("Este chat no tiene rama propia", "This chat has no branch of its own"));
+                    return;
+                };
+                self.spawn_pr(id, cwd, branch, true, ctx);
+                self.toast(tr("Subiendo la rama y creando el PR...", "Pushing the branch and creating the PR..."));
+            }
+            Act::CheckPr(id) => {
+                let Some((p, c)) = self.cfg.find_chat(&id) else { return };
+                if let Some(branch) = c.branch.clone() {
+                    let cwd = Self::chat_cwd(p, c);
+                    self.spawn_pr(id, cwd, branch, false, ctx);
+                }
+            }
+            Act::OpenPr(id) => {
+                if let Some(pr) = self.rt.get(&id).and_then(|r| r.pr.clone()) {
+                    term::open_url(&pr.url);
+                }
+            }
+            Act::Cleanup(id) => self.cleanup = Some(id),
+            Act::ConfirmCleanup(id) => {
+                let Some((p, c)) = self.cfg.find_chat(&id) else { return };
+                let (root, wt, branch) = (PathBuf::from(config::expand(&p.path)), c.worktree.clone(), c.branch.clone());
+                if let Some(mut rt) = self.rt.remove(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        t.kill();
+                    }
+                }
+                let mut errs = Vec::new();
+                if let Some(w) = &wt {
+                    let w = config::expand(w);
+                    if let Err(e) = git::run(&root, &["worktree", "remove", "--force", &w.to_string_lossy()]) {
+                        errs.push(e);
+                    }
+                    let _ = git::run(&root, &["worktree", "prune"]);
+                }
+                if let Some(b) = &branch {
+                    if let Err(e) = git::run(&root, &["branch", "-D", b]) {
+                        errs.push(e);
+                    }
+                }
+                for g in &mut self.cfg.groups {
+                    for p in &mut g.projects {
+                        p.chats.retain(|c| c.id != id);
+                    }
+                }
+                if self.chat.as_deref() == Some(&id) {
+                    self.chat = None;
+                }
+                self.cfg.save();
+                if errs.is_empty() {
+                    self.toast(tr("Worktree y rama eliminados", "Worktree and branch removed"));
+                } else {
+                    let e = errs.join(" / ");
+                    crate::log::log(format!("limpieza de worktree: {e}"));
+                    self.toast(trf!("Limpieza con errores: {e}", "Cleanup had errors: {e}"));
+                }
+            }
+            Act::NewShell(path) => {
+                let id = uuid::Uuid::new_v4().to_string();
+                if let Some(id) = self.create_chat(&path, id, Some("Shell".into()), false, None, None) {
+                    if let Some(p) = self.cfg.project_mut(&path) {
+                        if let Some(c) = p.chats.iter_mut().find(|c| c.id == id) {
+                            c.kind = Some("shell".into());
+                        }
+                    }
+                    self.cfg.save();
+                    self.apply(Act::SelectChat(id), ctx);
+                }
+            }
             Act::NewChat(path) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 if let Some(id) = self.create_chat(&path, id, None, self.new_wt, None, None) {
@@ -923,7 +1309,11 @@ impl App {
                 if let Some((gi, pi)) = self.cfg.find_project(&path) {
                     let p = self.cfg.groups[gi].projects.remove(pi);
                     for c in &p.chats {
-                        self.rt.remove(&c.id);
+                        if let Some(mut rt) = self.rt.remove(&c.id) {
+                            if let Some(t) = rt.term.as_mut() {
+                                t.kill();
+                            }
+                        }
                         if self.chat.as_deref() == Some(&c.id) {
                             self.chat = None;
                         }
@@ -985,21 +1375,33 @@ impl App {
             }
             Act::Restart(id) => {
                 if let Some(rt) = self.rt.get_mut(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        if !t.is_daemon() {
+                            t.kill();
+                        }
+                    }
                     rt.term = None;
                     rt.err = None;
                     rt.st = None;
                 }
-                self.start_chat(&id, ctx);
+                self.start_chat_ex(&id, true, ctx);
                 self.want_focus = true;
             }
             Act::Stop(id) => {
                 if let Some(rt) = self.rt.get_mut(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        t.kill();
+                    }
                     rt.term = None;
                     rt.st = Some(St::Off);
                 }
             }
             Act::DeleteChat(id) => {
-                self.rt.remove(&id);
+                if let Some(mut rt) = self.rt.remove(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        t.kill();
+                    }
+                }
                 let mut wt = None;
                 for g in &mut self.cfg.groups {
                     for p in &mut g.projects {
@@ -1056,6 +1458,10 @@ impl App {
                 let label = host.map(|h| h.label()).unwrap_or(alias);
                 self.toast(format!("GitHub: {label} activa{applied}"));
             }
+            Act::OpenLink(path) => {
+                self.files = true;
+                self.apply(Act::OpenFile(path), ctx);
+            }
             Act::OpenFile(path) => {
                 if self.editor.as_ref().map(|e| e.dirty).unwrap_or(false) {
                     self.toast(tr("Guarda (Cmd+S) o descarta el archivo actual primero", "Save (Cmd+S) or discard the current file first"));
@@ -1108,7 +1514,10 @@ impl App {
                         self.commit_msg.clear();
                         self.toast(tr("Commit creado", "Commit created"));
                     }
-                    Err(e) => self.toast(trf!("Commit falló: {e}", "Commit failed: {e}")),
+                    Err(e) => {
+                    crate::log::log(format!("commit: {e}"));
+                    self.toast(trf!("Commit falló: {e}", "Commit failed: {e}"));
+                },
                 }
                 self.apply(Act::RefreshDiff, ctx);
             }
@@ -1236,15 +1645,24 @@ impl App {
             }
             Act::RestartBot(id) => {
                 if let Some(rt) = self.rt.get_mut(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        if !t.is_daemon() {
+                            t.kill();
+                        }
+                    }
                     rt.term = None;
                     rt.err = None;
                     rt.st = None;
                 }
-                self.start_bot(&id, ctx);
+                self.start_bot_ex(&id, true, ctx);
                 self.want_focus = true;
             }
             Act::DeleteBot(id) => {
-                self.rt.remove(&id);
+                if let Some(mut rt) = self.rt.remove(&id) {
+                    if let Some(t) = rt.term.as_mut() {
+                        t.kill();
+                    }
+                }
                 self.cfg.bots.retain(|b| b.id != id);
                 if self.bot.as_deref() == Some(&id) {
                     self.bot = None;
@@ -1256,7 +1674,10 @@ impl App {
                 let Some(cwd) = self.active_cwd() else { return };
                 match git::run(&cwd, &["restore", "--staged", "--worktree", "."]) {
                     Ok(_) => self.toast(tr("Cambios revertidos (los archivos nuevos sin seguimiento se conservan)", "Changes reverted (new untracked files are kept)")),
-                    Err(e) => self.toast(trf!("No se pudo revertir: {e}", "Could not revert: {e}")),
+                    Err(e) => {
+                    crate::log::log(format!("revert: {e}"));
+                    self.toast(trf!("No se pudo revertir: {e}", "Could not revert: {e}"));
+                },
                 }
                 self.apply(Act::RefreshDiff, ctx);
             }
@@ -1280,6 +1701,18 @@ impl App {
                             self.check_updates(ctx, true);
                             ui.close_menu();
                         }
+                        ui.menu_button(tr("Diagnóstico", "Diagnostics"), |ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button(tr("Copiar diagnóstico", "Copy diagnostics")).clicked() {
+                                ctx.copy_text(self.diagnostics());
+                                self.toast(tr("Diagnóstico copiado al portapapeles", "Diagnostics copied to clipboard"));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("Abrir carpeta de logs", "Open logs folder")).clicked() {
+                                term::open_url(&crate::log::dir().to_string_lossy());
+                                ui.close_menu();
+                            }
+                        });
                         ui.separator();
                         ui.menu_button(tr("Terminal", "Terminal"), |ui| {
                             ui.set_min_width(240.0);
@@ -1603,9 +2036,20 @@ impl App {
                             ui.label(RichText::new(format!(" {letter} ")).small().strong().color(c).background_color(c.gamma_multiply(0.18)))
                                 .on_hover_text(format!("claude-{}", b.account));
                             if !tasks.is_empty() {
-                                ui.label(RichText::new(tasks.len().to_string()).small().color(DIM));
-                            }
-                            if attention {
+                                let run = tasks.iter().filter(|t| t.3 == St::Running).count();
+                                let need = tasks.iter().filter(|t| t.3 == St::Needs || t.4).count();
+                                ui.label(RichText::new(tasks.len().to_string()).small().color(DIM))
+                                    .on_hover_text(trf!("{} tareas", "{} tasks", tasks.len()));
+                                if need > 0 {
+                                    ui.label(RichText::new(format!("{need}!")).small().strong().color(NEED))
+                                        .on_hover_text(trf!("{need} te necesitan", "{need} need you"));
+                                }
+                                if run > 0 {
+                                    ui.label(RichText::new(run.to_string()).small().color(RUN))
+                                        .on_hover_text(trf!("{run} trabajando", "{run} working"));
+                                    dot(ui, RUN);
+                                }
+                            } else if attention {
                                 dot(ui, NEED);
                             }
                         });
@@ -1763,7 +2207,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             dot(ui, st_color(st, review));
                                             let wt = if c.worktree.is_some() { "  · wt" } else { "" };
-                                            let t = RichText::new(format!("{}{wt}", c.name)).size(12.5).color(if on { TEXT } else { MUTED });
+                                            let t = RichText::new(format!("{}{}{wt}", if c.is_shell() { "$ " } else { "" }, c.name)).size(12.5).color(if on { TEXT } else { MUTED });
                                             let r = ui.selectable_label(on, t);
                                             if r.clicked() {
                                                 acts.push(Act::SelectChat(c.id.clone()));
@@ -1848,23 +2292,50 @@ impl App {
 
             Frame::new().fill(HEAD).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    dot(ui, st_color(st, review));
-                    ui.label(RichText::new(&c.name).strong().color(TEXT));
-                    if let Some(b) = &c.branch {
-                        ui.label(RichText::new(b).small().monospace().color(MUTED)).on_hover_text(tr("Worktree propio", "Own worktree"));
-                    }
-                    if let Some(bn) = c.bot.as_ref().and_then(|b| self.cfg.bot(b)).map(|b| b.name.clone()) {
-                        ui.label(RichText::new(trf!("delegado por {bn}", "delegated by {bn}")).small().color(OTHER));
-                    }
-                    ui.label(RichText::new(format!("↺ {}", &c.session_id[..8])).small().color(DIM))
-                        .on_hover_text(trf!("Sesión {}\nSe retoma con claude --resume", "Session {}\nResumed with claude --resume", c.session_id));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button("▾", |ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button(tr("+ Shell (terminal normal)", "+ Shell (plain terminal)")).clicked() {
+                                acts.push(Act::NewShell(p.path.clone()));
+                                ui.close_menu();
+                            }
+                            ui.checkbox(&mut self.new_wt, tr("Chats nuevos con worktree propio", "New chats get their own worktree"));
+                        });
                         if ui.button("+ Chat").on_hover_text("Cmd+T").clicked() {
                             acts.push(Act::NewChat(p.path.clone()));
                         }
-                        ui.checkbox(&mut self.new_wt, RichText::new("worktree").small())
-                            .on_hover_text(tr("El chat nuevo trabaja en su propia rama y carpeta", "The new chat works in its own branch and folder"));
+                        if c.branch.is_some() {
+                            let pr = self.rt.get(&c.id).and_then(|r| r.pr.clone());
+                            let label = match &pr {
+                                Some(p) => format!("PR · {}", p.state.to_lowercase()),
+                                None => "PR".into(),
+                            };
+                            ui.menu_button(label, |ui| {
+                                match &pr {
+                                    Some(p) => {
+                                        if ui.button(tr("Abrir PR en el navegador", "Open PR in browser")).on_hover_text(&p.url).clicked() {
+                                            acts.push(Act::OpenPr(c.id.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    None => {
+                                        if ui.button(tr("Subir rama y crear PR", "Push branch and create PR")).clicked() {
+                                            acts.push(Act::CreatePr(c.id.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                                if ui.button(tr("Actualizar estado", "Refresh status")).clicked() {
+                                    acts.push(Act::CheckPr(c.id.clone()));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(tr("Limpiar worktree y rama...", "Clean up worktree and branch...")).clicked() {
+                                    acts.push(Act::Cleanup(c.id.clone()));
+                                    ui.close_menu();
+                                }
+                            });
+                        }
                         ui.separator();
                         for a in self.cfg.accounts.iter().rev() {
                             let on = p.account == a.name;
@@ -1910,6 +2381,20 @@ impl App {
                         if ui.button("↻").on_hover_text(tr("Reiniciar sesión", "Restart session")).clicked() {
                             acts.push(Act::Restart(cid.clone()));
                         }
+                    // Lo de la izquierda usa solo el espacio que sobra y se recorta.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    dot(ui, st_color(st, review));
+                    ui.add(egui::Label::new(RichText::new(&c.name).strong().color(TEXT)).truncate());
+                    if let Some(b) = &c.branch {
+                        ui.add(egui::Label::new(RichText::new(b).small().monospace().color(MUTED)).truncate()).on_hover_text(tr("Worktree propio", "Own worktree"));
+                    }
+                    if let Some(bn) = c.bot.as_ref().and_then(|b| self.cfg.bot(b)).map(|b| b.name.clone()) {
+                        ui.add(egui::Label::new(RichText::new(trf!("delegado por {bn}", "delegated by {bn}")).small().color(OTHER)).truncate());
+                    }
+                    if !c.is_shell() {
+                        ui.add(egui::Label::new(RichText::new(format!("↺ {}", &c.session_id[..8.min(c.session_id.len())])).small().color(DIM)).truncate())
+                            .on_hover_text(trf!("Sesión {}\nSe retoma con claude --resume", "Session {}\nResumed with claude --resume", c.session_id));
+                    }
                     });
                 });
             });
@@ -1987,6 +2472,12 @@ impl App {
         match &mut rt.term {
             Some(t) if t.is_alive() => {
                 let r = t.ui(ui, &style, input, focused);
+                if let Some(f) = t.clicked_link.take() {
+                    acts.push(Act::OpenLink(f));
+                }
+                if t.search_open {
+                    search_bar(ctx, key, r.rect, t);
+                }
                 if focused {
                     let cur = t.last_cursor.unwrap_or(r.rect);
                     ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: r.rect, cursor_rect: cur }));
@@ -2259,6 +2750,45 @@ impl App {
     }
 
     fn modals(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        if let Some(id) = self.cleanup.clone() {
+            let info = self.cfg.find_chat(&id).map(|(p, c)| {
+                let cwd = Self::chat_cwd(p, c);
+                let dirty = git::run(&cwd, &["status", "--porcelain"]).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                (c.name.clone(), c.branch.clone().unwrap_or_default(), dirty)
+            });
+            let merged = self.rt.get(&id).and_then(|r| r.pr.as_ref()).map(|p| p.state == "MERGED").unwrap_or(false);
+            let mut close = info.is_none();
+            if let Some((name, branch, dirty)) = info {
+                egui::Modal::new(egui::Id::new("cleanup")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(RichText::new(trf!("Limpiar \"{name}\"", "Clean up \"{name}\"")).strong().size(16.0));
+                    ui.add_space(6.0);
+                    ui.label(trf!(
+                        "Se detiene la sesión, se borra el worktree y la rama {branch}, y se quita el chat.",
+                        "Stops the session, deletes the worktree and the branch {branch}, and removes the chat."
+                    ));
+                    if dirty {
+                        ui.label(RichText::new(tr("Ojo: hay cambios sin commit que se van a perder.", "Careful: there are uncommitted changes that will be lost.")).color(NEED));
+                    }
+                    if !merged {
+                        ui.label(RichText::new(tr("El PR no aparece como mergeado.", "The PR does not show as merged.")).small().color(MUTED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new(tr("Eliminar", "Delete")).color(NEED)).clicked() {
+                            acts.push(Act::ConfirmCleanup(id.clone()));
+                            close = true;
+                        }
+                        if ui.button(tr("Cancelar", "Cancel")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            if close {
+                self.cleanup = None;
+            }
+        }
         let mut nb_create = false;
         let mut nb_cancel = false;
         if let Some(nb) = &mut self.new_bot {
@@ -2546,6 +3076,8 @@ impl eframe::App for App {
         self.scan(ctx);
         self.after_check(ctx);
         self.process_events();
+        self.drain_bg();
+        self.pr_poll(ctx);
         self.process_inbox(ctx);
         self.write_bot_status();
         self.top_bar(ctx, &mut acts);
@@ -2743,4 +3275,26 @@ fn chrono_now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let d = secs % 86400;
     format!("{:02}:{:02}:{:02} UTC", d / 3600, (d / 60) % 60, d % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ellip_cuts_with_ellipsis() {
+        assert_eq!(ellip("hola", 10), "hola");
+        assert_eq!(ellip("Fresh review of integrity", 8), "Fresh r…");
+        assert_eq!(ellip("ñandú ñandú", 6).chars().count(), 6);
+    }
+
+    #[test]
+    fn agents_running_first_and_capped() {
+        let a = |id: &str, done: bool| claude::Agent { id: id.into(), kind: String::new(), desc: id.into(), done };
+        let ag = vec![a("1", true), a("2", false), a("3", true), a("4", false), a("5", false)];
+        let (v, hidden) = agents_for_display(&ag, 3);
+        let ids: Vec<&str> = v.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["5", "4", "2"]);
+        assert_eq!(hidden, 2);
+    }
 }

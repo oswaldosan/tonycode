@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test
+
+      - name: Build release
+        if: github.event_name == 'push'
+        run: cargo build --release
+
+      - name: Bundle
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p dist
+          scripts/bundle.sh target/release/tonycode dist/tonycode.app
+          codesign --force --deep -s - dist/tonycode.app
+          cd dist && ditto -c -k --keepParent tonycode.app tonycode-macos-arm64.zip
+
+      - name: Publish prerelease
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="b-${GITHUB_SHA::7}"
+          gh release create "$TAG" dist/tonycode-macos-arm64.zip \
+            --prerelease --target "$GITHUB_SHA" \
+            --title "build ${GITHUB_SHA::7}" \
+            --notes "Build automático de ${GITHUB_SHA}. tonycode lo descarga al actualizarse."
+          # Deja solo los 10 builds más recientes.
+          gh release list --limit 100 --json tagName,isPrerelease \
+            --jq '.[] | select(.isPrerelease) | .tagName' | tail -n +11 | \
+            xargs -r -n1 gh release delete --cleanup-tag -y

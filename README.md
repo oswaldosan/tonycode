@@ -18,8 +18,11 @@ Para actualizar después de cambios: vuelve a correr `./install.sh`.
 - **Proyectos en grupos** (Trabajo, Freelance, Personal...). `+ proyecto` abre el selector de carpeta. Flechas para reordenar; clic derecho para cambiar la cuenta, mover a otro grupo o quitar.
 - **Varios chats por proyecto.** Cada chat es una sesión real de `claude` en una terminal integrada. Clic derecho en un chat: renombrar, reiniciar, detener, eliminar.
 - **Cuenta Claude por proyecto** (`work` / `personal`): se lanza con `CLAUDE_CONFIG_DIR=~/.claude-work` o `~/.claude-personal`. Arriba a la derecha eliges la cuenta por defecto para proyectos nuevos.
-- **Sesiones retomables:** cada chat tiene su ID de sesión. Al reabrir la app usa `claude --resume <id>`.
-- **Worktree por chat** (casilla `worktree` junto a `+ Chat`): crea la rama `tonycode/chat-N-xxxx` en `~/.tonycode/worktrees/<proyecto>/`.
+- **Sesiones que sobreviven:** las terminales corren en un proceso aparte (`tonycode daemon`). Si cierras la app o se actualiza, Claude sigue trabajando y al abrir de nuevo se reconecta con la pantalla tal como estaba. Si el daemon no corre (por ejemplo tras reiniciar la Mac), cada chat se retoma con `claude --resume <id>`.
+- **Estado exacto:** tonycode le pasa a cada sesión hooks de Claude Code (`UserPromptSubmit`, `PostToolUse`, `Stop`, `Notification`), así sabe con certeza cuándo está trabajando, cuándo terminó y cuándo pide permiso.
+- **Shell por proyecto:** `▾` junto a `+ Chat` → `+ Shell` abre una terminal normal en la carpeta del proyecto (aparece como `$ Shell`).
+- **Worktree por chat** (`▾` junto a `+ Chat` → "Chats nuevos con worktree propio"): crea la rama `tonycode/chat-N-xxxx` en `~/.tonycode/worktrees/<proyecto>/`.
+- **PR del worktree:** botón `PR` en chats con rama propia: subir la rama y crear el PR (`gh pr create --fill`), ver su estado (abierto, mergeado), abrirlo en el navegador y **Limpiar worktree y rama** cuando ya terminaste.
 - **Sub agentes:** se leen del archivo de sesión de Claude (llamadas a Task/Agent) y se muestran bajo el chat y en la franja superior.
 - **Te necesita:** detecta cuando Claude pide permiso o termina en un chat que no estás viendo. Lo marca en la barra lateral y manda una notificación de macOS si la app no está al frente.
 - **Archivos:** panel con navegador y editor simple (Cmd+S guarda).
@@ -36,9 +39,10 @@ Un bot es una sesión de Claude que coordina tus proyectos. Le das tickets ("ten
   - `./tc delegate <proyecto> --title "DNG-2395: ..." --prompt "..."` crea un chat en ese proyecto, con su rama, y lo arranca con ese prompt.
   - `./tc status` muestra el estado de cada tarea (running, idle, needs, exited) y sus últimas líneas.
   - `./tc tail <id>` y `./tc send <id> "mensaje"` sirven para dar seguimiento.
+  - `./tc wait [ids] [--timeout s]` espera a que las tareas dejen de trabajar; `./tc diff <id>` muestra los archivos cambiados y el diff para revisar.
 - **Cuentas:** el bot usa su propia cuenta. Cada tarea delegada usa la cuenta del proyecto donde corre.
 - **Permisos:** si una tarea pide permiso, aparece en Te necesita y el bot no puede aprobarla, salvo que actives "Puede responder prompts de permiso" en ese bot.
-- Las tareas aparecen bajo el bot y dentro de su proyecto, marcadas "delegado por <bot>".
+- Las tareas aparecen bajo el bot y dentro de su proyecto, marcadas "delegado por <bot>". En la fila del bot ves cuántas tareas tiene, cuántas te necesitan y cuántas están trabajando.
 
 ## Actualizaciones
 
@@ -48,12 +52,23 @@ Para buscar al instante usa el menú **tonycode ▾ → Buscar actualización** 
 
 Flujo: haz cambios donde quieras, `git push` a master, y la app se actualiza sola desde su carpeta de código.
 
+**Builds precompilados:** cada push a master corre las pruebas en GitHub Actions y publica `tonycode-macos-arm64.zip` como prerelease `b-<commit>`. Al actualizar, tonycode baja ese build (segundos) en vez de compilar; si todavía no está listo, compila como antes. Las sesiones abiertas siguen corriendo durante la actualización.
+
+## Diagnóstico
+
+**tonycode ▾ → Diagnóstico:** "Copiar diagnóstico" copia versión, sistema, estado del daemon y el final del log (para pegarlo en un issue). El log está en `~/.tonycode/logs/tonycode.log` e incluye errores y cierres inesperados.
+
 ## Atajos
 
 | Atajo | Acción |
 |---|---|
 | Cmd+K | Buscar proyecto o chat |
 | Cmd+T | Nuevo chat en el proyecto actual |
+| Cmd+1 … Cmd+9 | Ir al chat 1 a 9 del proyecto actual |
+| Cmd+Shift+[ / ] | Chat anterior / siguiente |
+| Cmd+F | Buscar en la terminal (Enter siguiente, Shift+Enter anterior, Esc cierra) |
+| Cmd+C | Copiar la selección |
+| Cmd+clic | Abrir un link en el navegador o un archivo en el editor |
 | Cmd+S | Guardar archivo en el editor |
 | Cmd+V | Pegar en la terminal |
 | Esc | Cerrar panel de GitHub |
@@ -89,7 +104,7 @@ Los símbolos de Claude Code (logo, cajas, spinners, ⎿) se dibujan a mano para
 - **Escuchar** en la barra del chat repite el último resumen; **■ Detener voz** o Cmd+. lo corta.
 - Puedes elegir la voz del sistema (por ejemplo Paulina o Mónica) y la velocidad.
 
-Usa los hooks `Stop` y `Notification` de Claude Code, pasados con `--settings` solo para las sesiones de tonycode; tus archivos de configuración de Claude no se tocan.
+Usa los mismos hooks de estado, pasados con `--settings` solo para las sesiones de tonycode; tus archivos de configuración de Claude no se tocan.
 
 ## Idioma
 
@@ -126,4 +141,6 @@ email = "tu@correo.com"
 ## Limitaciones conocidas (v0.1)
 
 - Reordenar proyectos es con flechas, no con arrastrar.
-- Al eliminar un chat con worktree, la carpeta del worktree se conserva (bórrala con `git worktree remove <ruta>`).
+- "Eliminar chat" conserva el worktree; para borrarlo usa `PR → Limpiar worktree y rama`.
+- Los builds precompilados son solo para Apple Silicon; en Intel siempre compila.
+- Los hooks se pasan con `--settings`: si tienes hooks propios en esos mismos eventos, Claude Code los combina.

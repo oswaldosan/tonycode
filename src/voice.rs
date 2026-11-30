@@ -32,6 +32,8 @@ pub fn hook_cli() -> i32 {
     let event = v["hook_event_name"].as_str().unwrap_or("").to_string();
     let text = match event.as_str() {
         "Stop" => v["last_assistant_message"].as_str().unwrap_or("").to_string(),
+        "PostToolUse" => v["tool_name"].as_str().unwrap_or("").to_string(),
+        "UserPromptSubmit" => String::new(),
         _ => v["message"].as_str().unwrap_or("").to_string(),
     };
     let ev = HookEvent { chat, event, text };
@@ -45,21 +47,34 @@ pub fn hook_cli() -> i32 {
     0
 }
 
-/// Archivos que se pasan a claude cuando el modo voz está activo:
-/// settings con los hooks y el texto que se agrega al system prompt.
-pub fn prepare_files(lang_en: bool) -> Option<(PathBuf, PathBuf)> {
-    let dir = config::app_dir().join("voice");
+/// Settings con los hooks que tonycode le pasa a TODAS las sesiones de Claude (`--settings`).
+/// Con ellos el estado (trabajando / listo / pide permiso) es exacto, no adivinado.
+pub fn hook_settings() -> Option<PathBuf> {
+    let dir = config::app_dir().join("hooks");
     std::fs::create_dir_all(&dir).ok()?;
     let exe = std::env::current_exe().ok()?;
     let cmd = format!("'{}' hook", exe.display());
+    let h = serde_json::json!([{ "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }] }]);
     let settings = serde_json::json!({
         "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }] }],
+            "UserPromptSubmit": h,
+            "PostToolUse": h,
+            "Stop": h,
             "Notification": [{ "matcher": "permission_prompt", "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }] }]
         }
     });
-    let sp = dir.join("hooks-settings.json");
-    std::fs::write(&sp, serde_json::to_string_pretty(&settings).ok()?).ok()?;
+    let sp = dir.join("settings.json");
+    let body = serde_json::to_string_pretty(&settings).ok()?;
+    if std::fs::read_to_string(&sp).ok().as_deref() != Some(body.as_str()) {
+        std::fs::write(&sp, body).ok()?;
+    }
+    Some(sp)
+}
+
+/// Texto que se agrega al system prompt cuando el modo voz está activo.
+pub fn append_prompt(lang_en: bool) -> Option<PathBuf> {
+    let dir = config::app_dir().join("voice");
+    std::fs::create_dir_all(&dir).ok()?;
     let prompt = if lang_en {
         "When you finish responding, end your reply with one line that starts with 'Summary:' containing one or two short sentences in natural spoken language (no code, paths or symbols) saying what you did or what you need from the user. That line will be read aloud."
     } else {
@@ -67,7 +82,7 @@ pub fn prepare_files(lang_en: bool) -> Option<(PathBuf, PathBuf)> {
     };
     let pp = dir.join(if lang_en { "append-prompt-en.txt" } else { "append-prompt-es.txt" });
     std::fs::write(&pp, prompt).ok()?;
-    Some((sp, pp))
+    Some(pp)
 }
 
 /// Saca un resumen corto para leer en voz alta.

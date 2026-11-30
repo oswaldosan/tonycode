@@ -98,13 +98,15 @@ cada tarea delegada corre en su propia sesión de Claude dentro del proyecto{wt}
 - `./tc status` muestra cada tarea: estado (running, idle, needs, exited), rama y últimas líneas.
 - `./tc tail <task-id> [n]` muestra las últimas líneas de una tarea.
 - `./tc send <task-id> "<mensaje>"` le escribe a la sesión de esa tarea (seguimiento, aclaraciones).
+- `./tc diff <task-id>` muestra los archivos cambiados y el diff de la tarea (para revisar su trabajo).
+- `./tc wait [task-id ...] [--timeout s]` espera a que esas tareas (o todas) dejen de trabajar (máx. 100 s por defecto).
 
 ## Cómo trabajar
 
 1. Por cada ticket identifica el proyecto. Si no es claro a cuál repo pertenece, pregunta antes de delegar.
 2. Delega una tarea por ticket. El prompt debe ser autocontenido: ID del ticket, objetivo, contexto,
    criterios de aceptación y restricciones. Incluye siempre: "No hagas push, merge ni deploy sin que el usuario lo apruebe".
-3. Revisa `./tc status` para dar seguimiento. Cuando una tarea quede `idle`, usa `./tc tail` para ver qué reportó.
+3. Usa `./tc wait` en vez de revisar en bucle. Cuando una tarea quede `idle`, usa `./tc tail` para ver qué reportó y `./tc diff` para revisar los cambios.
 4. {approve}
 5. Resume al usuario: qué se delegó, dónde (proyecto y rama) y en qué estado va cada tarea.
 "#,
@@ -124,7 +126,7 @@ pub fn status_path(bot_id: &str) -> PathBuf {
 /// Devuelve Some(código) si los argumentos eran un comando del CLI.
 pub fn cli(args: &[String]) -> Option<i32> {
     let cmd = args.get(1)?.as_str();
-    if !matches!(cmd, "projects" | "delegate" | "send" | "status" | "tail" | "help" | "--help") {
+    if !matches!(cmd, "projects" | "delegate" | "send" | "status" | "tail" | "diff" | "wait" | "help" | "--help") {
         return None;
     }
     Some(match run_cli(cmd, &args[2..]) {
@@ -176,7 +178,7 @@ fn read_status(bot: &Bot) -> Status {
 
 fn run_cli(cmd: &str, rest: &[String]) -> Result<(), String> {
     if cmd == "help" || cmd == "--help" {
-        println!("{}", tr("tc projects | delegate <proyecto> --title T --prompt P | status | tail <id> [n] | send <id> <texto>", "tc projects | delegate <project> --title T --prompt P | status | tail <id> [n] | send <id> <text>"));
+        println!("{}", tr("tc projects | delegate <proyecto> --title T --prompt P | status | tail <id> [n] | send <id> <texto> | diff <id> | wait [ids] [--timeout s]", "tc projects | delegate <project> --title T --prompt P | status | tail <id> [n] | send <id> <text> | diff <id> | wait [ids] [--timeout s]"));
         return Ok(());
     }
     let cfg = Config::load();
@@ -259,9 +261,76 @@ fn run_cli(cmd: &str, rest: &[String]) -> Result<(), String> {
                 println!("{l}");
             }
         }
+        "diff" => {
+            let id = rest.first().ok_or(tr("uso: tc diff <task-id>", "usage: tc diff <task-id>"))?;
+            let full = resolve_task(&cfg, &bot, id)?;
+            let (p, c) = cfg.find_chat(&full).ok_or(tr("la tarea ya no existe", "the task no longer exists"))?;
+            let cwd = c.worktree.as_ref().map(|w| config::expand(w)).unwrap_or_else(|| config::expand(&p.path));
+            print!("{}", task_diff(&cwd, 400));
+        }
+        "wait" => {
+            let timeout: u64 = flag(rest, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(100);
+            let ids: Vec<String> = rest
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || rest[i - 1] != "--timeout"))
+                .map(|(_, a)| resolve_task(&cfg, &bot, a))
+                .collect::<Result<_, _>>()?;
+            let start = std::time::Instant::now();
+            loop {
+                let st = read_status(&bot);
+                let watched: Vec<&TaskStatus> = st.tasks.iter().filter(|t| ids.is_empty() || ids.contains(&t.id)).collect();
+                let pending = ids.iter().any(|i| !st.tasks.iter().any(|t| &t.id == i));
+                if !pending && waiting_done(&watched) {
+                    for t in &watched {
+                        println!("[{}] {}  {} / {}", t.state, &t.id[..8], t.project, t.title);
+                    }
+                    break;
+                }
+                if start.elapsed().as_secs() >= timeout {
+                    println!("{}", trf!("Siguen corriendo después de {timeout} s; vuelve a correr ./tc wait", "Still running after {timeout} s; run ./tc wait again"));
+                    for t in &watched {
+                        println!("[{}] {}  {} / {}", t.state, &t.id[..8], t.project, t.title);
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// true cuando ninguna de las tareas sigue trabajando.
+pub fn waiting_done(tasks: &[&TaskStatus]) -> bool {
+    tasks.iter().all(|t| t.state != "running")
+}
+
+/// Resumen de cambios de una tarea: archivos tocados y el diff (limitado a `max` líneas).
+pub fn task_diff(cwd: &Path, max: usize) -> String {
+    let mut out = String::new();
+    let status = git::run(cwd, &["status", "--short"]).unwrap_or_default();
+    if status.trim().is_empty() {
+        out.push_str(tr("Sin cambios sin commit.\n", "No uncommitted changes.\n"));
+    } else {
+        out.push_str(&status);
+        out.push('\n');
+    }
+    if let Ok(stat) = git::run(cwd, &["diff", "--stat", "HEAD"]) {
+        out.push_str(&stat);
+        out.push('\n');
+    }
+    let diff = git::run(cwd, &["diff", "HEAD"]).unwrap_or_default();
+    let lines: Vec<&str> = diff.lines().collect();
+    for l in lines.iter().take(max) {
+        out.push_str(l);
+        out.push('\n');
+    }
+    if lines.len() > max {
+        out.push_str(&trf!("... ({} líneas más)\n", "... ({} more lines)\n", lines.len() - max));
+    }
+    out
 }
 
 pub fn cwd_string(p: &Path) -> String {
@@ -293,13 +362,15 @@ Always reply to the user in English.
 - `./tc status` shows each task: state (running, idle, needs, exited), branch and last lines.
 - `./tc tail <task-id> [n]` shows the last lines of a task.
 - `./tc send <task-id> "<message>"` writes to that task's session (follow-ups, clarifications).
+- `./tc diff <task-id>` shows the task's changed files and diff (to review its work).
+- `./tc wait [task-id ...] [--timeout s]` waits until those tasks (or all) stop working (100 s max by default).
 
 ## How to work
 
 1. For each ticket identify the project. If it is unclear which repo it belongs to, ask before delegating.
 2. Delegate one task per ticket. The prompt must be self-contained: ticket ID, goal, context,
    acceptance criteria and constraints. Always include: "Do not push, merge or deploy without the user's approval".
-3. Check `./tc status` to follow up. When a task goes `idle`, use `./tc tail` to see what it reported.
+3. Use `./tc wait` instead of polling in a loop. When a task goes `idle`, use `./tc tail` to see what it reported and `./tc diff` to review the changes.
 4. {approve}
 5. Summarize for the user: what was delegated, where (project and branch) and the state of each task.
 "#,

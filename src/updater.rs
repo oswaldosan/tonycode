@@ -18,9 +18,19 @@ pub enum Upd {
     Error(String),
 }
 
+/// Carpeta del código fuente: la que anotó install.sh, o donde se compiló.
 pub fn source_dir() -> PathBuf {
+    if let Ok(s) = std::fs::read_to_string(crate::config::app_dir().join("source_dir")) {
+        let p = PathBuf::from(s.trim());
+        if p.join(".git").exists() {
+            return p;
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
+
+/// Repo de GitHub donde CI publica los builds.
+pub const REPO: &str = "oswaldosan/tonycode";
 
 pub fn short_commit() -> String {
     BUILT_COMMIT.chars().take(7).collect()
@@ -67,15 +77,46 @@ pub fn spawn_checker(state: Arc<Mutex<Upd>>, ctx: egui::Context) {
     });
 }
 
-/// Comando que actualiza: pull, compila e instala. Imprime una marca al terminar bien.
+/// Script de actualización: pull, y luego baja el build precompilado de CI (segundos).
+/// Si ese build aún no existe (o no es Apple Silicon), compila con install.sh.
+pub fn update_script(dir: &Path) -> String {
+    format!(
+        r#"set -e
+cd '{dir}'
+git pull --ff-only
+SHA=$(git rev-parse --short=7 HEAD)
+ZIP="tonycode-macos-arm64.zip"
+TMP=$(mktemp -d)
+OK=0
+if [ "$(uname -m)" = "arm64" ] && [ "$(uname)" = "Darwin" ]; then
+  echo "==> Buscando build precompilado b-$SHA"
+  if curl -fsSL -o "$TMP/$ZIP" "https://github.com/{repo}/releases/download/b-$SHA/$ZIP" 2>/dev/null; then OK=1;
+  elif command -v gh >/dev/null 2>&1 && gh release download "b-$SHA" -R {repo} -p "$ZIP" -D "$TMP" --clobber 2>/dev/null; then OK=1; fi
+fi
+if [ "$OK" = "1" ]; then
+  ditto -x -k "$TMP/$ZIP" "$TMP/x"
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/tonycode.app"
+  mv "$TMP/x/tonycode.app" "$HOME/Applications/tonycode.app"
+  mkdir -p "$HOME/.tonycode" && pwd > "$HOME/.tonycode/source_dir"
+  echo "==> Instalado el build precompilado"
+else
+  echo "==> No hay build precompilado para $SHA todavía; compilando"
+  ./install.sh --no-open
+fi
+rm -rf "$TMP"
+echo
+echo TONYCODE_UPDATE_OK
+"#,
+        dir = dir.display().to_string().replace('\'', "'\\''"),
+        repo = REPO
+    )
+}
+
+/// Comando que actualiza. Imprime una marca al terminar bien.
 pub fn update_command() -> (String, Vec<String>) {
     let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let dir = source_dir();
-    let line = format!(
-        "cd '{}' && git pull --ff-only && ./install.sh --no-open && echo && echo TONYCODE_UPDATE_OK",
-        dir.display()
-    );
-    (sh, vec!["-lc".into(), line])
+    (sh, vec!["-lc".into(), update_script(&source_dir())])
 }
 
 /// Relanza la app instalada y sale.
