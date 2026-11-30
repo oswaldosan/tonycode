@@ -293,7 +293,8 @@ impl Term {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, style: &Style, input: Vec<Event>, focused: bool) -> egui::Response {
-        let rect = ui.available_rect_before_wrap();
+        // Nunca más ancha/alta que el área visible, aunque algo haya ensanchado el panel.
+        let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let font = FontId::new(style.size, egui::FontFamily::Monospace);
         // Ancho real de celda: medido sobre una línea larga para que coincida con cómo egui

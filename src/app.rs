@@ -1796,11 +1796,20 @@ impl App {
                                         if on {
                                             if let Some(rt) = rt {
                                                 let ag = &rt.tracker.agents;
-                                                for a in ag.iter().skip(ag.len().saturating_sub(6)) {
+                                                let (shown, hidden) = agents_for_display(ag, 5);
+                                                let chars = ((ui.available_width() - 30.0) / 6.8).max(12.0) as usize;
+                                                for a in &shown {
                                                     let col = if a.done { OK } else { RUN };
-                                                    ui.label(
-                                                        RichText::new(format!("  └ {} · {}", a.kind, a.desc)).monospace().size(11.0).color(col),
-                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("  └ {}", ellip(&a.desc, chars))).monospace().size(11.0).color(col),
+                                                        )
+                                                        .extend(),
+                                                    )
+                                                    .on_hover_text(format!("{} · {}", a.kind, a.desc));
+                                                }
+                                                if hidden > 0 {
+                                                    ui.label(RichText::new(trf!("    +{hidden} más", "    +{hidden} more")).small().color(DIM));
                                                 }
                                             }
                                         }
@@ -1908,13 +1917,26 @@ impl App {
             // Sub agentes
             if let Some(rt) = self.rt.get(&cid) {
                 if !rt.tracker.agents.is_empty() {
+                    let width = ui.available_width();
                     Frame::new().inner_margin(Margin::symmetric(12, 6)).fill(term::bg()).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("SUB AGENTES").small().strong().color(DIM));
-                            let ag = &rt.tracker.agents;
-                            for a in ag.iter().skip(ag.len().saturating_sub(8)) {
+                        ui.set_max_width(width - 24.0);
+                        let ag = &rt.tracker.agents;
+                        let running = ag.iter().filter(|a| !a.done).count();
+                        let (shown, hidden) = agents_for_display(ag, 12);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(trf!("SUB AGENTES  {running} corriendo · {} listos", "SUBAGENTS  {running} running · {} done", ag.len() - running))
+                                    .small()
+                                    .strong()
+                                    .color(DIM),
+                            );
+                        });
+                        egui::ScrollArea::horizontal().id_salt("agents_strip").max_width(width - 24.0).show(ui, |ui| {
+                          ui.horizontal(|ui| {
+                            for a in &shown {
                                 let col = if a.done { OK } else { RUN };
-                                let txt = format!("{}  {}  {}", a.kind, a.desc, if a.done { tr("listo", "done") } else { tr("corriendo", "running") });
+                                let kind = if a.kind == "general-purpose" { String::new() } else { format!("{} · ", a.kind) };
+                                let txt = format!("{kind}{}", ellip(&a.desc, 34));
                                 Frame::new()
                                     .fill(PANEL)
                                     .stroke(egui::Stroke::new(1.0_f32, LINE))
@@ -1923,10 +1945,15 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             dot(ui, col);
-                                            ui.label(RichText::new(txt).small().color(TEXT));
+                                            ui.add(egui::Label::new(RichText::new(txt).small().color(TEXT)).extend())
+                                                .on_hover_text(format!("{} · {}", a.kind, a.desc));
                                         });
                                     });
                             }
+                            if hidden > 0 {
+                                ui.label(RichText::new(trf!("+{hidden} más", "+{hidden} more")).small().color(DIM));
+                            }
+                          });
                         });
                     });
                 }
@@ -2692,6 +2719,24 @@ fn setup_style(ctx: &egui::Context) {
         s.spacing.item_spacing = vec2(6.0, 4.0);
         s.spacing.button_padding = vec2(8.0, 3.0);
     });
+}
+
+/// Recorta un texto a `n` caracteres con "…".
+fn ellip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>().trim_end())
+    }
+}
+
+/// Sub agentes para mostrar: primero los que corren, luego los terminados más recientes.
+fn agents_for_display(ag: &[claude::Agent], max: usize) -> (Vec<claude::Agent>, usize) {
+    let mut v: Vec<claude::Agent> = ag.iter().rev().filter(|a| !a.done).cloned().collect();
+    v.extend(ag.iter().rev().filter(|a| a.done).cloned());
+    let hidden = v.len().saturating_sub(max);
+    v.truncate(max);
+    (v, hidden)
 }
 
 fn chrono_now() -> String {
