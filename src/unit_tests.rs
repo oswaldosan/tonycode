@@ -131,3 +131,20 @@ fn update_script_is_valid_shell() {
     let ok = std::process::Command::new("bash").arg("-n").arg(&f).status().unwrap().success();
     assert!(ok, "script inválido:\n{s}");
 }
+
+#[test]
+fn icons_robot_and_detect() {
+    use crate::icons::{detect, load, parse_robot, Robot};
+    let r = Robot { style: "evil".into(), color: 3, initials: "AB".into() };
+    assert_eq!(parse_robot(&r.encode()), Some(r));
+    assert_eq!(parse_robot("robot:cute:1:").unwrap().initials, "");
+    assert!(parse_robot("~/logo.png").is_none());
+    let dir = std::env::temp_dir().join(format!("tc-icon-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    assert!(detect(&dir).is_none());
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"), dir.join("public/favicon.png")).unwrap();
+    let found = detect(&dir).unwrap();
+    assert!(found.ends_with("public/favicon.png"));
+    let img = load(&found, 48).unwrap();
+    assert!(img.size[0] <= 48 && img.size[1] <= 48);
+}

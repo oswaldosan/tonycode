@@ -3,6 +3,7 @@
 mod i18n;
 mod daemon;
 mod find;
+mod icons;
 mod log;
 mod app;
 mod bots;

@@ -50,6 +50,9 @@ pub struct Bot {
     /// Lista de tareas desplegada en la barra. None = solo cuando el bot está seleccionado.
     #[serde(default)]
     pub expanded: Option<bool>,
+    /// Ícono del bot: ruta a una imagen.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl Bot {
@@ -75,6 +78,9 @@ pub struct Project {
     /// None = automático (expandido si está seleccionado o tiene chats abiertos).
     #[serde(default)]
     pub expanded: Option<bool>,
+    /// Ícono: ruta a una imagen, "none" para ninguno, o vacío para detectar el favicon.
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub chats: Vec<ChatCfg>,
 }

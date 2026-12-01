@@ -134,6 +134,9 @@ enum Act {
     SelectChat(String),
     NewChat(String),
     NewShell(String),
+    OpenIconPicker(IconTarget),
+    SetIcon(IconTarget, Option<String>),
+    PickIconFile(IconTarget),
     ToggleInbox,
     ToggleBots,
     SetBotExpanded(String, bool),
@@ -183,6 +186,22 @@ enum Act {
     DeleteBot(String),
 }
 
+#[derive(Clone, PartialEq)]
+enum IconTarget {
+    Project(String),
+    Bot(String),
+}
+
+/// Iniciales de un nombre: "Aceable Bot" -> "AB".
+fn initials(name: &str) -> String {
+    let ws: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    match ws.len() {
+        0 => String::new(),
+        1 => ws[0].chars().take(2).collect::<String>().to_uppercase(),
+        _ => ws.iter().take(2).filter_map(|w| w.chars().next()).collect::<String>().to_uppercase(),
+    }
+}
+
 struct NewBot {
     name: String,
     account: String,
@@ -226,6 +245,10 @@ pub struct App {
     term_input: Vec<egui::Event>,
     bot: Option<String>,
     new_bot: Option<NewBot>,
+    /// Íconos cargados / detectados.
+    icons: crate::icons::Icons,
+    /// Selector de ícono abierto: a quién y el robot en edición.
+    icon_pick: Option<(IconTarget, crate::icons::Robot)>,
     last_inbox: Instant,
     last_status: Instant,
     pending_enter: Vec<(String, Instant)>,
@@ -285,6 +308,8 @@ impl App {
             term_input: Vec::new(),
             bot: None,
             new_bot: None,
+            icons: Default::default(),
+            icon_pick: None,
             last_inbox: Instant::now(),
             last_status: Instant::now(),
             pending_enter: Vec::new(),
@@ -1253,6 +1278,51 @@ impl App {
                 }
                 self.cfg.save();
             }
+            Act::OpenIconPicker(t) => {
+                let (cur, name) = match &t {
+                    IconTarget::Project(p) => {
+                        let pr = self.cfg.find_project(p).map(|(g, i)| &self.cfg.groups[g].projects[i]);
+                        (pr.and_then(|p| p.icon.clone()), pr.map(|p| p.name.clone()).unwrap_or_default())
+                    }
+                    IconTarget::Bot(id) => {
+                        let b = self.cfg.bots.iter().find(|b| &b.id == id);
+                        (b.and_then(|b| b.icon.clone()), b.map(|b| b.name.clone()).unwrap_or_default())
+                    }
+                };
+                let robot = cur.as_deref().and_then(crate::icons::parse_robot).unwrap_or(crate::icons::Robot {
+                    style: "good".into(),
+                    color: 0,
+                    initials: initials(&name),
+                });
+                self.icon_pick = Some((t, robot));
+            }
+            Act::PickIconFile(t) => {
+                if let Some(f) = rfd::FileDialog::new()
+                    .set_title(tr("Elige una imagen (png, ico, jpg, webp)", "Choose an image (png, ico, jpg, webp)"))
+                    .add_filter("Imagen", &["png", "ico", "jpg", "jpeg", "webp", "gif"])
+                    .pick_file()
+                {
+                    let path = config::short(&f);
+                    self.apply(Act::SetIcon(t, Some(path)), ctx);
+                }
+            }
+            Act::SetIcon(t, v) => {
+                match &t {
+                    IconTarget::Project(p) => {
+                        if let Some(p) = self.cfg.project_mut(p) {
+                            p.icon = v;
+                        }
+                    }
+                    IconTarget::Bot(id) => {
+                        if let Some(b) = self.cfg.bots.iter_mut().find(|b| &b.id == id) {
+                            b.icon = v;
+                        }
+                    }
+                }
+                self.icons.reset();
+                self.icon_pick = None;
+                self.cfg.save();
+            }
             Act::NewShell(path) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 if let Some(id) = self.create_chat(&path, id, Some("Shell".into()), false, None, None) {
@@ -1322,6 +1392,7 @@ impl App {
                         path: path.clone(),
                         account: self.cfg.default_account.clone(),
                         gh: None,
+                        icon: None,
                         expanded: None,
                         chats: vec![],
                     });
@@ -1604,6 +1675,7 @@ impl App {
                     use_worktree: nb.worktree,
                     allow_approve: nb.approve,
                     expanded: None,
+                    icon: None,
                 });
                 self.cfg.save();
                 self.apply(Act::SelectBot(id), ctx);
@@ -2024,6 +2096,7 @@ impl App {
                             acts.push(Act::SetBotExpanded(b.id.clone(), !expanded));
                         }
                         dot(ui, st_color(st, review));
+                        self.icons.paint(ui, b.icon.as_deref(), None, 20.0);
                         let r = ui.selectable_label(sel, RichText::new(&b.name).color(if sel { TEXT } else { Color32::from_gray(200) }));
                         if r.clicked() {
                             acts.push(Act::SelectBot(b.id.clone()));
@@ -2044,6 +2117,10 @@ impl App {
                             }
                             if ui.button(tr("Reiniciar sesión", "Restart session")).clicked() {
                                 acts.push(Act::RestartBot(b.id.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("Ícono...", "Icon...")).clicked() {
+                                acts.push(Act::OpenIconPicker(IconTarget::Bot(b.id.clone())));
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -2171,6 +2248,7 @@ impl App {
                                 {
                                     acts.push(Act::SetExpanded(p.path.clone(), Some(!expanded)));
                                 }
+                                self.icons.paint(ui, p.icon.as_deref(), Some(&config::expand(&p.path)), 18.0);
                                 let t = RichText::new(&p.name).color(if sel { TEXT } else { Color32::from_gray(200) });
                                 let r = ui.selectable_label(sel, t);
                                 if r.clicked() {
@@ -2193,6 +2271,10 @@ impl App {
                                         }
                                     }
                                     ui.separator();
+                                    if ui.button(tr("Ícono...", "Icon...")).clicked() {
+                                        acts.push(Act::OpenIconPicker(IconTarget::Project(p.path.clone())));
+                                        ui.close_menu();
+                                    }
                                     if ui.button(tr("Quitar de tonycode", "Remove from tonycode")).clicked() {
                                         acts.push(Act::RemoveProject(p.path.clone()));
                                         ui.close_menu();
@@ -2792,6 +2874,92 @@ impl App {
     }
 
     fn modals(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        if let Some((target, mut robot)) = self.icon_pick.clone() {
+            let mut close = false;
+            let detected = match &target {
+                IconTarget::Project(p) => self.icons.detected(&config::expand(p)),
+                IconTarget::Bot(_) => None,
+            };
+            egui::Modal::new(egui::Id::new("icon_pick")).show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.label(RichText::new(tr("Ícono", "Icon")).strong().size(16.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 10.0, Color32::from_rgb(0x1A, 0x1C, 0x20));
+                    crate::icons::draw_robot(ui.painter(), rect.shrink(8.0), &robot);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(tr("Robot", "Robot")).small().color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for (key, es, en) in crate::icons::STYLES {
+                                let r = crate::icons::Robot { style: key.to_string(), ..robot.clone() };
+                                if crate::icons::robot_rect_preview(ui, &r, 48.0, robot.style == *key).on_hover_text(tr(es, en)).clicked() {
+                                    robot.style = key.to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for (i, c) in crate::icons::COLORS.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(c[0], c[1], c[2]));
+                                if robot.color == i {
+                                    ui.painter().circle_stroke(rect.center(), 9.5, egui::Stroke::new(1.5_f32, TEXT));
+                                }
+                                if resp.clicked() {
+                                    robot.color = i;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("Iniciales", "Initials")).small().color(MUTED));
+                            let mut ini = robot.initials.clone();
+                            if ui.add(egui::TextEdit::singleline(&mut ini).desired_width(50.0).char_limit(3)).changed() {
+                                robot.initials = ini.chars().filter(|c| !c.is_whitespace() && *c != ':').take(3).collect();
+                            }
+                            ui.label(RichText::new(tr("(vacío = sin iniciales)", "(empty = none)")).small().color(DIM));
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+                if ui.button(tr("Usar este robot", "Use this robot")).clicked() {
+                    acts.push(Act::SetIcon(target.clone(), Some(robot.encode())));
+                }
+                ui.separator();
+                ui.label(RichText::new(tr("O una imagen (logo de la empresa o del app)", "Or an image (company or app logo)")).small().color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr("Elegir imagen...", "Choose image...")).clicked() {
+                        acts.push(Act::PickIconFile(target.clone()));
+                    }
+                    if let IconTarget::Project(_) = &target {
+                        let lbl = match &detected {
+                            Some(_) => tr("Detectar automáticamente (favicon / ícono del app)", "Auto-detect (favicon / app icon)"),
+                            None => tr("Detectar automáticamente (no se encontró)", "Auto-detect (none found)"),
+                        };
+                        let b = ui.button(lbl);
+                        let b = match &detected {
+                            Some(d) => b.on_hover_text(d.to_string_lossy()),
+                            None => b,
+                        };
+                        if b.clicked() {
+                            acts.push(Act::SetIcon(target.clone(), None));
+                        }
+                    }
+                    if ui.button(tr("Sin ícono", "No icon")).clicked() {
+                        acts.push(Act::SetIcon(target.clone(), Some(crate::icons::NONE.into())));
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button(tr("Cancelar", "Cancel")).clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                self.icon_pick = None;
+            } else if let Some(p) = self.icon_pick.as_mut() {
+                p.1 = robot;
+            }
+        }
         if let Some(id) = self.cleanup.clone() {
             let info = self.cfg.find_chat(&id).map(|(p, c)| {
                 let cwd = Self::chat_cwd(p, c);
