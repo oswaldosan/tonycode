@@ -700,7 +700,7 @@ impl App {
         }
         self.last_scan = Instant::now();
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<(String, String, Option<String>, Option<PathBuf>)> = Vec::new();
         for (id, rt) in self.rt.iter_mut() {
             let Some(t) = &rt.term else { continue };
             if !t.is_alive() {
@@ -753,9 +753,17 @@ impl App {
             let name = self
                 .cfg
                 .find_chat(id)
-                .map(|(p, c)| format!("{} / {}", p.name, c.name))
+                .map(|(_, c)| c.name.clone())
                 .or_else(|| self.cfg.bot(id).map(|b| b.name.clone()))
                 .unwrap_or_default();
+            // Quién avisa: proyecto (o bot) con su ícono.
+            let (owner, icon, dir) = match self.cfg.find_chat(id) {
+                Some((p, _)) => (p.name.clone(), p.icon.clone(), Some(config::expand(&p.path))),
+                None => match self.cfg.bot(id) {
+                    Some(b) => (b.name.clone(), b.icon.clone(), None),
+                    None => (String::new(), None, None),
+                },
+            };
             let shell = self.cfg.find_chat(id).map(|(_, c)| c.is_shell()).unwrap_or(false);
             if shell {
                 // Una terminal normal no "termina" ni pide permiso: sin avisos.
@@ -768,10 +776,10 @@ impl App {
             } else {
                 if old == St::Running && new == St::Idle && t.started.elapsed().as_secs() > 8 {
                     rt.review = true;
-                    notes.push(trf!("Terminó: {name}", "Finished: {name}"));
+                    notes.push((owner.clone(), trf!("Terminó: {name}", "Finished: {name}"), icon.clone(), dir.clone()));
                 }
                 if new == St::Needs && old != St::Needs {
-                    notes.push(trf!("Pide permiso: {name}", "Needs permission: {name}"));
+                    notes.push((owner.clone(), trf!("Pide permiso: {name}", "Needs permission: {name}"), icon.clone(), dir.clone()));
                 }
                 if bell && new != St::Needs {
                     rt.review = true;
@@ -780,8 +788,18 @@ impl App {
             rt.st = Some(new);
         }
         if self.cfg.notify && !focused {
-            for n in notes {
-                notify(&n);
+            for (owner, msg, icon, dir) in notes {
+                let image = match crate::icons::kind(icon.as_deref()) {
+                    crate::icons::Kind::Image => icon.as_deref().map(config::expand),
+                    crate::icons::Kind::Detect => dir.as_deref().and_then(|d| self.icons.detected(d)),
+                    _ => None,
+                };
+                let badge = crate::icons::kind(icon.as_deref());
+                let emoji = match &badge {
+                    crate::icons::Kind::Robot(r) => crate::icons::emoji(&r.style),
+                    _ => "",
+                };
+                notify_rich(&format!("{emoji}{}{owner}", if emoji.is_empty() { "" } else { " " }), &msg, image.as_deref());
             }
         }
         // sub agentes y rama del chat activo
@@ -2016,7 +2034,7 @@ impl App {
                             if let Some(rt) = self.rt.get(&c.id) {
                                 if rt.attention() {
                                     let why = if rt.st() == St::Needs { tr("pide permiso", "needs permission") } else { tr("terminó, revisar", "finished, review") };
-                                    inbox.push((c.id.clone(), p.name.clone(), c.name.clone(), why, st_color(rt.st(), rt.review)));
+                                    inbox.push((c.id.clone(), p.name.clone(), c.name.clone(), why, st_color(rt.st(), rt.review), p.icon.clone(), config::expand(&p.path)));
                                 }
                             }
                         }
@@ -2034,7 +2052,7 @@ impl App {
                     if open {
                         // Con muchos avisos, la lista tiene su propio scroll para no empujar todo.
                         egui::ScrollArea::vertical().id_salt("inbox_scroll").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
-                        for (id, pn, cn, why, col) in inbox {
+                        for (id, pn, cn, why, col, icon, pdir) in inbox {
                             // Dos líneas recortadas (nombre / proyecto · motivo); todo el bloque es clicable.
                             let fr = Frame::new()
                                 .fill(Color32::from_rgb(0x1A, 0x1C, 0x20))
@@ -2042,15 +2060,21 @@ impl App {
                                 .inner_margin(Margin { left: 20, right: 6, top: 4, bottom: 4 })
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(RichText::new(&cn).small().color(TEXT));
-                                    ui.label(RichText::new(format!("{pn} · {why}")).small().color(MUTED));
+                                    ui.horizontal(|ui| {
+                                        // Ícono del proyecto a la izquierda, a la altura de las dos líneas.
+                                        self.icons.paint(ui, icon.as_deref(), Some(&pdir), 22.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&cn).small().color(TEXT));
+                                            ui.label(RichText::new(format!("{pn} · {why}")).small().color(MUTED));
+                                        });
+                                    });
                                 });
                             let r = ui.interact(fr.response.rect, egui::Id::new(("inbox", &id)), egui::Sense::click());
                             if r.hovered() {
                                 ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            ui.painter().circle_filled(r.rect.left_top() + vec2(10.0, 11.0), 3.5, col);
+                            ui.painter().circle_filled(r.rect.left_center() + vec2(10.0, 0.0), 3.5, col);
                             if r.clicked() {
                                 acts.push(Act::SelectChat(id));
                             }
@@ -2488,6 +2512,10 @@ impl App {
                     // Lo de la izquierda usa solo el espacio que sobra y se recorta.
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     dot(ui, st_color(st, review));
+                    if self.icons.paint(ui, p.icon.as_deref(), Some(&config::expand(&p.path)), 20.0) {
+                        ui.label(RichText::new(&p.name).color(MUTED)).on_hover_text(&p.path);
+                        ui.label(RichText::new("/").color(DIM));
+                    }
                     ui.add(egui::Label::new(RichText::new(&c.name).strong().color(TEXT)).truncate());
                     if let Some(b) = &c.branch {
                         ui.add(egui::Label::new(RichText::new(b).small().monospace().color(MUTED)).truncate()).on_hover_text(tr("Worktree propio", "Own worktree"));
@@ -2666,6 +2694,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 dot(ui, st_color(st, review));
+                self.icons.paint(ui, bot.icon.as_deref(), None, 22.0);
                 ui.label(RichText::new(&bot.name).strong().color(TEXT));
                 ui.label(RichText::new("lead bot").small().color(OTHER));
                 let scope = if bot.projects.is_empty() { tr("todos los proyectos", "all projects").to_string() } else { trf!("{} proyectos", "{} projects", bot.projects.len()) };
@@ -3309,6 +3338,40 @@ impl eframe::App for App {
     }
 }
 
+/// terminal-notifier (Homebrew), si está: permite mostrar la imagen del proyecto.
+#[cfg(target_os = "macos")]
+fn terminal_notifier() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"].iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+/// Notificación con título (proyecto o bot) y, si se puede, su ícono.
+fn notify_rich(title: &str, msg: &str, image: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(tn) = terminal_notifier() {
+            let mut cmd = std::process::Command::new(tn);
+            let group = format!("tonycode-{title}");
+            cmd.args(["-title", "tonycode", "-subtitle", title, "-message", msg, "-group", group.as_str()]);
+            if let Some(img) = image {
+                let img = img.to_string_lossy().to_string();
+                cmd.args(["-contentImage", img.as_str()]);
+            }
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+        let q = |s: &str| s.replace('\\', "").replace('"', "'");
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &format!("display notification \"{}\" with title \"tonycode\" subtitle \"{}\"", q(msg), q(title))])
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, msg, image);
+    }
+}
+
+#[allow(dead_code)]
 fn notify(msg: &str) {
     #[cfg(target_os = "macos")]
     {

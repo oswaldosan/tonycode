@@ -368,6 +368,20 @@ pub fn draw_robot(p: &Painter, rect: Rect, r: &Robot) {
     }
 }
 
+/// Emoji que acompaña al robot en las notificaciones del sistema.
+pub fn emoji(style: &str) -> &'static str {
+    match style {
+        "evil" => "😈",
+        "dark" => "👹",
+        "cute" => "🥰",
+        "visor" => "🕶️",
+        "cyclops" => "👁️",
+        "sleepy" => "😴",
+        "boss" => "😎",
+        _ => "🤖",
+    }
+}
+
 /// Lo que hay guardado en `icon`.
 pub enum Kind {
     Nothing,
