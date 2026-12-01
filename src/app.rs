@@ -134,6 +134,9 @@ enum Act {
     SelectChat(String),
     NewChat(String),
     NewShell(String),
+    ToggleInbox,
+    ToggleBots,
+    SetBotExpanded(String, bool),
     CreatePr(String),
     OpenPr(String),
     CheckPr(String),
@@ -1236,6 +1239,20 @@ impl App {
                     self.toast(trf!("Limpieza con errores: {e}", "Cleanup had errors: {e}"));
                 }
             }
+            Act::ToggleInbox => {
+                self.cfg.inbox_collapsed = !self.cfg.inbox_collapsed;
+                self.cfg.save();
+            }
+            Act::ToggleBots => {
+                self.cfg.bots_collapsed = !self.cfg.bots_collapsed;
+                self.cfg.save();
+            }
+            Act::SetBotExpanded(id, v) => {
+                if let Some(b) = self.cfg.bots.iter_mut().find(|b| b.id == id) {
+                    b.expanded = Some(v);
+                }
+                self.cfg.save();
+            }
             Act::NewShell(path) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 if let Some(id) = self.create_chat(&path, id, Some("Shell".into()), false, None, None) {
@@ -1586,6 +1603,7 @@ impl App {
                     projects: nb.projects,
                     use_worktree: nb.worktree,
                     allow_approve: nb.approve,
+                    expanded: None,
                 });
                 self.cfg.save();
                 self.apply(Act::SelectBot(id), ctx);
@@ -1933,33 +1951,50 @@ impl App {
                     }
                 }
                 if !inbox.is_empty() {
-                    ui.label(RichText::new(trf!("TE NECESITA  {}", "NEEDS YOU  {}", inbox.len())).small().strong().color(NEED));
-                    for (id, pn, cn, why, col) in inbox {
-                        // Dos líneas recortadas (nombre / proyecto · motivo); todo el bloque es clicable.
-                        let fr = Frame::new()
-                            .fill(Color32::from_rgb(0x1A, 0x1C, 0x20))
-                            .corner_radius(4.0)
-                            .inner_margin(Margin { left: 20, right: 6, top: 4, bottom: 4 })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&cn).small().color(TEXT));
-                                ui.label(RichText::new(format!("{pn} · {why}")).small().color(MUTED));
-                            });
-                        let r = ui.interact(fr.response.rect, egui::Id::new(("inbox", &id)), egui::Sense::click());
-                        if r.hovered() {
-                            ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let open = !self.cfg.inbox_collapsed;
+                    ui.horizontal(|ui| {
+                        let c = chevron(ui, open);
+                        let h = ui.add(egui::Label::new(RichText::new(trf!("TE NECESITA  {}", "NEEDS YOU  {}", inbox.len())).small().strong().color(NEED)).sense(Sense::click()));
+                        if c.clicked() || h.clicked() {
+                            acts.push(Act::ToggleInbox);
                         }
-                        ui.painter().circle_filled(r.rect.left_top() + vec2(10.0, 11.0), 3.5, col);
-                        if r.clicked() {
-                            acts.push(Act::SelectChat(id));
+                    });
+                    if open {
+                        // Con muchos avisos, la lista tiene su propio scroll para no empujar todo.
+                        egui::ScrollArea::vertical().id_salt("inbox_scroll").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for (id, pn, cn, why, col) in inbox {
+                            // Dos líneas recortadas (nombre / proyecto · motivo); todo el bloque es clicable.
+                            let fr = Frame::new()
+                                .fill(Color32::from_rgb(0x1A, 0x1C, 0x20))
+                                .corner_radius(4.0)
+                                .inner_margin(Margin { left: 20, right: 6, top: 4, bottom: 4 })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(&cn).small().color(TEXT));
+                                    ui.label(RichText::new(format!("{pn} · {why}")).small().color(MUTED));
+                                });
+                            let r = ui.interact(fr.response.rect, egui::Id::new(("inbox", &id)), egui::Sense::click());
+                            if r.hovered() {
+                                ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().circle_filled(r.rect.left_top() + vec2(10.0, 11.0), 3.5, col);
+                            if r.clicked() {
+                                acts.push(Act::SelectChat(id));
+                            }
                         }
+                        });
                     }
                     ui.add_space(10.0);
                 }
 
+                let bots_open = !self.cfg.bots_collapsed;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("BOTS", "BOTS")).small().strong().color(DIM));
+                    let c = chevron(ui, bots_open);
+                    let h = ui.add(egui::Label::new(RichText::new(tr("BOTS", "BOTS")).small().strong().color(DIM)).sense(Sense::click()));
+                    if c.clicked() || h.clicked() {
+                        acts.push(Act::ToggleBots);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("+ bot").clicked() {
                             self.new_bot = Some(NewBot {
@@ -1975,13 +2010,19 @@ impl App {
                 if self.cfg.bots.is_empty() {
                     ui.label(RichText::new(tr("Un bot líder reparte tickets entre tus proyectos", "A lead bot splits tickets across your projects")).small().color(DIM));
                 }
-                let bots_list = self.cfg.bots.clone();
+                let bots_list = if bots_open { self.cfg.bots.clone() } else { vec![] };
                 for b in &bots_list {
                     let sel = self.bot.as_deref() == Some(b.id.as_str());
                     let (st, review) = self.rt.get(&b.id).map(|r| (r.st(), r.review)).unwrap_or((St::Off, false));
                     let tasks = self.bot_tasks(&b.id);
                     let attention = tasks.iter().any(|t| t.3 == St::Needs || t.4);
+                    let expanded = b.expanded.unwrap_or(sel) && !tasks.is_empty();
                     ui.horizontal(|ui| {
+                        if tasks.is_empty() {
+                            ui.add_space(14.0 + ui.spacing().item_spacing.x);
+                        } else if chevron(ui, expanded).on_hover_text(tr("Mostrar u ocultar sus tareas", "Show or hide its tasks")).clicked() {
+                            acts.push(Act::SetBotExpanded(b.id.clone(), !expanded));
+                        }
                         dot(ui, st_color(st, review));
                         let r = ui.selectable_label(sel, RichText::new(&b.name).color(if sel { TEXT } else { Color32::from_gray(200) }));
                         if r.clicked() {
@@ -2035,7 +2076,7 @@ impl App {
                             }
                         });
                     });
-                    if sel {
+                    if expanded {
                         ui.indent(("bot_tasks", &b.id), |ui| {
                             for (id, proj, title, st, review) in &tasks {
                                 ui.horizontal(|ui| {

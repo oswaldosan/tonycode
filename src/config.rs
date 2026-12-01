@@ -47,6 +47,9 @@ pub struct Bot {
     /// Si es true, `tc send` puede responder a prompts de permiso.
     #[serde(default)]
     pub allow_approve: bool,
+    /// Lista de tareas desplegada en la barra. None = solo cuando el bot está seleccionado.
+    #[serde(default)]
+    pub expanded: Option<bool>,
 }
 
 impl Bot {
@@ -129,6 +132,11 @@ pub struct Config {
     pub gh_active: Option<String>,
     #[serde(default)]
     pub last_chat: Option<String>,
+    /// Secciones colapsadas de la barra lateral.
+    #[serde(default)]
+    pub inbox_collapsed: bool,
+    #[serde(default)]
+    pub bots_collapsed: bool,
     #[serde(default = "d_accounts")]
     pub accounts: Vec<Account>,
     #[serde(default)]
@@ -226,6 +234,8 @@ impl Config {
             }
         }
         toml::from_str("").unwrap_or_else(|_| Config {
+            inbox_collapsed: false,
+            bots_collapsed: false,
             claude_cmd: d_claude(),
             login_shell: true,
             notify: true,
