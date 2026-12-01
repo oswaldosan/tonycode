@@ -1946,9 +1946,14 @@ impl App {
         egui::SidePanel::left("side")
             .resizable(true)
             .default_width(280.0)
-            .width_range(220.0..=420.0)
+            .width_range(230.0..=640.0)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(10)).stroke(egui::Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| {
+                // Nada en la barra puede empujar su ancho: los textos largos se recortan con "…".
+                // Así el panel se achica y agranda libremente y no queda franja negra.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let w = ui.available_width();
+                ui.set_max_width(w);
                 // Te necesita
                 let mut inbox = Vec::new();
                 for g in &self.cfg.groups {
@@ -1966,9 +1971,21 @@ impl App {
                 if !inbox.is_empty() {
                     ui.label(RichText::new(trf!("TE NECESITA  {}", "NEEDS YOU  {}", inbox.len())).small().strong().color(NEED));
                     for (id, pn, cn, why, col) in inbox {
-                        let t = RichText::new(format!("     {cn}\n     {pn} · {why}")).small().color(TEXT);
-                        let b = egui::Button::new(t).fill(Color32::from_rgb(0x1A, 0x1C, 0x20)).min_size(vec2(ui.available_width(), 0.0));
-                        let r = ui.add(b);
+                        // Dos líneas recortadas (nombre / proyecto · motivo); todo el bloque es clicable.
+                        let fr = Frame::new()
+                            .fill(Color32::from_rgb(0x1A, 0x1C, 0x20))
+                            .corner_radius(4.0)
+                            .inner_margin(Margin { left: 20, right: 6, top: 4, bottom: 4 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(&cn).small().color(TEXT));
+                                ui.label(RichText::new(format!("{pn} · {why}")).small().color(MUTED));
+                            });
+                        let r = ui.interact(fr.response.rect, egui::Id::new(("inbox", &id)), egui::Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(1.0_f32, LINE), egui::StrokeKind::Inside);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         ui.painter().circle_filled(r.rect.left_top() + vec2(10.0, 11.0), 3.5, col);
                         if r.clicked() {
                             acts.push(Act::SelectChat(id));
@@ -3250,6 +3267,8 @@ fn setup_style(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(6.0, 4.0);
         s.spacing.button_padding = vec2(8.0, 3.0);
+        // Borde de los paneles más fácil de agarrar para redimensionar.
+        s.interaction.resize_grab_radius_side = 8.0;
     });
 }
 

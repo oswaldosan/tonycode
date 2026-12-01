@@ -589,7 +589,10 @@ impl Term {
     pub fn ui(&mut self, ui: &mut egui::Ui, style: &Style, input: Vec<Event>, focused: bool) -> egui::Response {
         // Nunca más ancha/alta que el área visible, aunque algo haya ensanchado el panel.
         let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        ui.allocate_rect(rect, Sense::hover());
+        // La franja izquierda no recibe clics: ahí se agarra el borde de la barra lateral
+        // para redimensionarla (si no, la terminal se "comía" el arrastre).
+        let resp = ui.interact(rect.with_min_x(rect.min.x + 10.0).with_max_x(rect.max.x - 10.0), ui.id().with("term_area"), Sense::click_and_drag());
         let font = FontId::new(style.size, egui::FontFamily::Monospace);
         // Ancho real de celda: medido sobre una línea larga para que coincida con cómo egui
         // coloca los caracteres (evita que el texto se corra respecto al cursor).
