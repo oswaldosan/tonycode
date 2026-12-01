@@ -66,7 +66,7 @@ Flujo: haz cambios donde quieras, `git push` a master, y la app se actualiza sol
 | Cmd+T | Nuevo chat en el proyecto actual |
 | Cmd+1 … Cmd+9 | Ir al chat 1 a 9 del proyecto actual |
 | Cmd+Shift+[ / ] | Chat anterior / siguiente |
-| Cmd+F | Buscar en la terminal (Enter siguiente, Shift+Enter anterior, Esc cierra) |
+| Cmd+F | Buscar en la conversación: panel con resultados legibles (clic para ver el mensaje completo y copiarlo; Esc cierra) |
 | Cmd+C | Copiar la selección |
 | Cmd+clic | Abrir un link en el navegador o un archivo en el editor |
 | Cmd+S | Guardar archivo en el editor |

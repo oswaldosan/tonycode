@@ -49,34 +49,43 @@ fn token_and_links() {
 }
 
 #[test]
-fn search_finds_all() {
-    use crate::term::{find_all, find_in_line};
-    assert_eq!(find_in_line("paso 1 listo, paso 2", "paso"), vec![0, 14]);
-    assert_eq!(find_in_line("ñaño paso", "paso"), vec![5]);
-    let lines = vec!["Hola".to_string(), "nada".into(), "hola HOLA".into()];
-    assert_eq!(find_all(&lines, "hola"), vec![(0, 0), (2, 0), (2, 5)]);
+fn find_transcript_and_matches() {
+    use crate::find::{matches, parse_transcript, snippet, Kind};
+    let body = [
+        r#"{"type":"user","message":{"role":"user","content":"Revisa el PR de Ravindran"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Listo, aprobé los 2 PRs."},{"type":"tool_use","name":"Bash","input":{"command":"gh pr view 3587"}}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"state: OPEN"}]}}"#,
+        r#"{"type":"user","isMeta":true,"message":{"content":"meta"}}"#,
+        "no es json",
+    ]
+    .join("\n");
+    let e = parse_transcript(&body);
+    let kinds: Vec<Kind> = e.iter().map(|x| x.kind).collect();
+    assert_eq!(kinds, vec![Kind::User, Kind::Claude, Kind::Tool, Kind::Output]);
+    assert_eq!(e[2].text, "Bash: gh pr view 3587");
+    assert_eq!(matches("Ravi y RAVI, ñandú ÑANDÚ", "ravi").len(), 2);
+    assert_eq!(matches("ñandú ÑANDÚ", "ñandú").len(), 2);
+    let long = format!("{} Ravindran {}", "a ".repeat(100), "b ".repeat(200));
+    let sn = snippet(&long, "ravi");
+    assert!(sn.contains("Ravindran") && sn.starts_with('…') && sn.ends_with('…'), "{sn}");
 }
 
 #[test]
-fn search_scrolls_history() {
+fn terminal_text_is_readable() {
     let ctx = egui::Context::default();
-    let mut t = crate::term::Term::spawn_local(
+    let t = crate::term::Term::spawn_local(
         "/bin/sh",
-        &["-c".into(), "for i in $(seq 1 120); do echo linea $i; done; echo fin-unico; sleep 2".into()],
+        &["-c".into(), "for i in $(seq 1 120); do echo linea $i; done; sleep 2".into()],
         std::path::Path::new("/tmp"),
         &[],
         ctx,
     )
     .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
-    t.search = "linea 7".into();
-    t.search_step(true);
-    // linea 7 y linea 70..79: 11 resultados
-    assert_eq!(t.search_hits, 11);
-    t.search = "linea 3".into();
-    t.search_step(true);
-    assert!(t.parser.lock().unwrap().screen().scrollback() > 0, "debió subir al historial");
-    t.search_close();
+    let (lines, _) = t.all_lines();
+    let e = crate::find::from_lines(&lines);
+    assert!(e.iter().any(|x| x.text == "linea 1") && e.iter().any(|x| x.text == "linea 120"));
+    // Leer el historial no mueve la vista de la terminal.
     assert_eq!(t.parser.lock().unwrap().screen().scrollback(), 0);
 }
 

@@ -154,15 +154,6 @@ pub struct Term {
     want_copy: bool,
     /// Archivo que se pidió abrir con Cmd+clic (la app lo abre en el editor).
     pub clicked_link: Option<std::path::PathBuf>,
-    /// Búsqueda (Cmd+F).
-    pub search_open: bool,
-    pub search_focus: bool,
-    pub search: String,
-    /// Resultado actual: (línea absoluta, columna), total de resultados e índice.
-    search_cur: Option<(usize, usize)>,
-    search_max: usize,
-    pub search_hits: usize,
-    pub search_idx: usize,
 }
 
 impl Drop for Term {
@@ -377,13 +368,6 @@ impl Term {
             last_cursor: None,
             want_copy: false,
             clicked_link: None,
-            search_open: false,
-            search_focus: false,
-            search: String::new(),
-            search_cur: None,
-            search_max: 0,
-            search_hits: 0,
-            search_idx: 0,
         }
     }
 
@@ -474,7 +458,7 @@ impl Term {
     }
 
     /// Todas las líneas (historial + pantalla). Devuelve también el máximo de scrollback.
-    fn all_lines(&self) -> (Vec<String>, usize) {
+    pub fn all_lines(&self) -> (Vec<String>, usize) {
         let Ok(mut p) = self.parser.lock() else { return (vec![], 0) };
         let orig = p.screen().scrollback();
         let (rows, cols) = p.screen().size();
@@ -498,50 +482,6 @@ impl Term {
         }
         p.screen_mut().set_scrollback(orig);
         (out, max)
-    }
-
-    /// Busca `self.search` y salta al siguiente (o anterior) resultado.
-    pub fn search_step(&mut self, forward: bool) {
-        let q = self.search.to_lowercase();
-        if q.is_empty() {
-            self.search_cur = None;
-            self.search_hits = 0;
-            return;
-        }
-        let (lines, max) = self.all_lines();
-        let hits = find_all(&lines, &q);
-        self.search_max = max;
-        self.search_hits = hits.len();
-        if hits.is_empty() {
-            self.search_cur = None;
-            return;
-        }
-        // Por defecto se busca desde abajo (lo más reciente) hacia arriba.
-        let i = match self.search_cur {
-            None => hits.len() - 1,
-            Some(cur) => match hits.iter().position(|h| *h == cur) {
-                Some(i) if forward => if i == 0 { hits.len() - 1 } else { i - 1 },
-                Some(i) => (i + 1) % hits.len(),
-                None => hits.iter().rposition(|h| *h <= cur).unwrap_or(hits.len() - 1),
-            },
-        };
-        self.search_idx = hits.len() - i;
-        let (line, _) = hits[i];
-        self.search_cur = Some(hits[i]);
-        let rows = self.size.0 as usize;
-        let off = (max as i64 - line as i64 + rows as i64 / 2).clamp(0, max as i64) as usize;
-        if let Ok(mut p) = self.parser.lock() {
-            p.screen_mut().set_scrollback(off);
-        }
-    }
-
-    pub fn search_close(&mut self) {
-        self.search_open = false;
-        self.search_cur = None;
-        self.search_hits = 0;
-        if let Ok(mut p) = self.parser.lock() {
-            p.screen_mut().set_scrollback(0);
-        }
     }
 
     fn scroll_lines(&mut self, lines: i64) {
@@ -789,18 +729,6 @@ impl Term {
                     painter.rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(sc.r(), sc.g(), sc.b(), 80));
                 }
             }
-            // resultados de búsqueda
-            if self.search_open && !self.search.is_empty() {
-                let q = self.search.to_lowercase();
-                let line = s.contents_between(r, 0, r, cols).to_lowercase();
-                let abs = (self.search_max as i64 - s.scrollback() as i64 + r as i64).max(0) as usize;
-                for col in find_in_line(&line, &q) {
-                    let cur = self.search_cur == Some((abs, col));
-                    let rr = Rect::from_min_size(pos2(origin.x + col as f32 * cw, y), vec2(q.chars().count() as f32 * cw, rh));
-                    let c = if cur { Color32::from_rgba_unmultiplied(255, 150, 40, 140) } else { Color32::from_rgba_unmultiplied(250, 210, 80, 70) };
-                    painter.rect_filled(rr, 2.0, c);
-                }
-            }
         }
         if !s.hide_cursor() && s.scrollback() == 0 {
             let (cr, cc) = s.cursor_position();
@@ -975,35 +903,6 @@ pub fn classify(tok: &str, cwd: &std::path::Path) -> Option<Link> {
 pub fn open_url(u: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(u).spawn();
-}
-
-/// Posiciones (en caracteres) donde aparece `q` en `line` (ambos ya en minúsculas).
-pub fn find_in_line(line: &str, q: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    if q.is_empty() {
-        return out;
-    }
-    let mut start = 0;
-    while let Some(i) = line[start..].find(q) {
-        let bi = start + i;
-        out.push(line[..bi].chars().count());
-        start = bi + q.len().max(1);
-        if start >= line.len() {
-            break;
-        }
-    }
-    out
-}
-
-/// Todos los resultados (línea, columna) en orden.
-pub fn find_all(lines: &[String], q: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        for c in find_in_line(&l.to_lowercase(), q) {
-            out.push((i, c));
-        }
-    }
-    out
 }
 
 pub fn key_bytes(k: Key, m: Modifiers, app: bool) -> Option<Vec<u8>> {

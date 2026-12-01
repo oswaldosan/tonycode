@@ -70,54 +70,6 @@ impl ChatRt {
     }
 }
 
-/// Barra de búsqueda (Cmd+F) arriba a la derecha de la terminal.
-fn search_bar(ctx: &egui::Context, key: &str, rect: egui::Rect, t: &mut Term) {
-    let w = 330.0;
-    egui::Area::new(egui::Id::new(("search", key)))
-        .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(rect.max.x - w - 34.0, rect.min.y + 8.0))
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(0x23, 0x26, 0x2C))
-                .stroke(egui::Stroke::new(1.0_f32, LINE))
-                .corner_radius(6.0)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(w);
-                    ui.horizontal(|ui| {
-                        let te = ui.add(egui::TextEdit::singleline(&mut t.search).hint_text(tr("Buscar en la terminal", "Search terminal")).desired_width(170.0));
-                        if std::mem::take(&mut t.search_focus) {
-                            te.request_focus();
-                        }
-                        if te.changed() {
-                            t.search_step(true);
-                        }
-                        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if enter {
-                            let back = ui.input(|i| i.modifiers.shift);
-                            t.search_step(!back);
-                            te.request_focus();
-                        }
-                        if ui.input(|i| i.key_pressed(Key::Escape)) {
-                            t.search_close();
-                            return;
-                        }
-                        let info = if t.search.is_empty() { String::new() } else if t.search_hits == 0 { tr("sin resultados", "no results").into() } else { format!("{}/{}", t.search_idx, t.search_hits) };
-                        ui.label(RichText::new(info).small().color(MUTED));
-                        if ui.small_button("↑").clicked() {
-                            t.search_step(true);
-                        }
-                        if ui.small_button("↓").clicked() {
-                            t.search_step(false);
-                        }
-                        if ui.small_button("✕").clicked() {
-                            t.search_close();
-                        }
-                    });
-                });
-        });
-}
-
 /// Flechita de expandir/colapsar.
 fn chevron(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::click());
@@ -258,6 +210,8 @@ pub struct App {
     commit_msg: String,
     confirm_revert: bool,
     rename: Option<(String, String)>,
+    /// Búsqueda abierta (Cmd+F).
+    find: Option<crate::find::Find>,
     /// Chat cuyo worktree se quiere limpiar (confirmación).
     cleanup: Option<String>,
     /// Resultados de tareas en segundo plano (PRs): (chat, pr, mensaje).
@@ -318,6 +272,7 @@ impl App {
             commit_msg: String::new(),
             confirm_revert: false,
             rename: None,
+            find: None,
             cleanup: None,
             bg: Arc::new(Mutex::new(Vec::new())),
             new_group: None,
@@ -832,10 +787,8 @@ impl App {
 
     fn grab_term_input(&mut self, ctx: &egui::Context) {
         // Esc con la búsqueda abierta la cierra (no se manda a la terminal).
-        if let Some(t) = self.active_key().and_then(|k| self.rt.get_mut(&k)).and_then(|r| r.term.as_mut()) {
-            if t.search_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                t.search_close();
-            }
+        if self.find.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.find = None;
         }
         if !self.term_owns_keys(ctx) {
             return;
@@ -1031,13 +984,11 @@ impl App {
             acts.push(Act::SetTermSize(self.cfg.term_size - 1.0));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            if let Some(t) = self.active_key().and_then(|k| self.rt.get_mut(&k)).and_then(|r| r.term.as_mut()) {
-                if t.search_open {
-                    t.search_close();
-                } else {
-                    t.search_open = true;
-                    t.search_focus = true;
-                }
+            let key = self.active_key();
+            match (&mut self.find, key) {
+                (Some(f), Some(k)) if f.key == k => f.focus = true,
+                (_, Some(k)) => self.find = Some(crate::find::Find::new(&k)),
+                _ => {}
             }
         }
         // Cmd+1..9: n-ésimo chat del proyecto actual.
@@ -1164,6 +1115,19 @@ impl App {
             self.cfg.lang,
             crate::log::tail(80)
         )
+    }
+
+    /// Historial (.jsonl) de la sesión de Claude de un chat o bot. None para un Shell.
+    fn transcript_path(&self, key: &str) -> Option<PathBuf> {
+        if let Some((p, c)) = self.cfg.find_chat(key) {
+            if c.is_shell() {
+                return None;
+            }
+            let cwd = Self::chat_cwd(p, c);
+            return Some(crate::find::transcript(&self.cfg.account_dir(&p.account), &cwd, &c.session_id));
+        }
+        let b = self.cfg.bots.iter().find(|b| b.id == key)?;
+        Some(crate::find::transcript(&self.cfg.account_dir(&b.account), &b.dir(), &b.session_id))
     }
 
     /// Chat o bot que se está viendo.
@@ -2481,6 +2445,29 @@ impl App {
     }
 
     fn term_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, key: &str, cwd: &Path, is_bot: bool, acts: &mut Vec<Act>) {
+        // Panel de búsqueda (Cmd+F): busca en el historial, no mueve la terminal.
+        if self.find.as_ref().map(|f| f.key == key).unwrap_or(false) {
+            let due = self.find.as_ref().map(|f| f.due()).unwrap_or(false);
+            if due {
+                let path = self.transcript_path(key);
+                let term = self.rt.get(key).and_then(|r| r.term.as_ref());
+                if let Some(f) = self.find.as_mut() {
+                    f.refresh(path.as_deref(), || term.map(|t| t.all_lines().0).unwrap_or_default());
+                }
+            }
+            let mut close = false;
+            if let Some(f) = self.find.as_mut() {
+                egui::SidePanel::right(egui::Id::new(("find_panel", key)))
+                    .resizable(true)
+                    .default_width(420.0)
+                    .width_range(280.0..=900.0)
+                    .frame(Frame::new().fill(Color32::from_rgb(0x14, 0x15, 0x18)).inner_margin(Margin::same(10)).stroke(egui::Stroke::new(1.0_f32, LINE)))
+                    .show_inside(ui, |ui| close = f.ui(ui));
+            }
+            if close {
+                self.find = None;
+            }
+        }
         let want = std::mem::take(&mut self.want_focus);
         let focused = self.term_owns_keys(ctx);
         let input = std::mem::take(&mut self.term_input);
@@ -2491,9 +2478,6 @@ impl App {
                 let r = t.ui(ui, &style, input, focused);
                 if let Some(f) = t.clicked_link.take() {
                     acts.push(Act::OpenLink(f));
-                }
-                if t.search_open {
-                    search_bar(ctx, key, r.rect, t);
                 }
                 if focused {
                     let cur = t.last_cursor.unwrap_or(r.rect);
