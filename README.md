@@ -21,6 +21,8 @@ Para actualizar después de cambios: vuelve a correr `./install.sh`.
 - **Sesiones que sobreviven:** las terminales corren en un proceso aparte (`tonycode daemon`). Si cierras la app o se actualiza, Claude sigue trabajando y al abrir de nuevo se reconecta con la pantalla tal como estaba. Si el daemon no corre (por ejemplo tras reiniciar la Mac), cada chat se retoma con `claude --resume <id>`.
 - **Estado exacto:** tonycode le pasa a cada sesión hooks de Claude Code (`UserPromptSubmit`, `PostToolUse`, `Stop`, `Notification`), así sabe con certeza cuándo está trabajando, cuándo terminó y cuándo pide permiso.
 - **Íconos:** clic derecho en un proyecto o bot → **Ícono...**. Puedes elegir uno de los robots de tonycode (bueno, malo, oscuro con ojos rojos, adorable, visor, cíclope, dormilón, jefe) en 9 colores y con iniciales, o una imagen propia (logo de la empresa o del app). Los proyectos sin ícono detectan solos su favicon o ícono del app (png, ico, jpg, webp; Next.js, Expo, iOS, Android, WordPress).
+- **Terminal general:** botón **Terminal** en la barra de abajo (o Ctrl+` / Cmd+J) abre un shell en un panel inferior, en cualquier vista (también con un bot). "Ir a la carpeta actual" hace `cd` a la carpeta del chat o bot que estás viendo. Al ocultarla sigue corriendo.
+- **Editar bot:** clic derecho en un bot → **Editar bot** para cambiar nombre, cuenta, proyectos a los que delega, worktree y permisos. Aplica al instante (`./tc projects` ya ve la lista nueva).
 - **Shell por proyecto:** `▾` junto a `+ Chat` → `+ Shell` abre una terminal normal en la carpeta del proyecto (aparece como `$ Shell`).
 - **Worktree por chat** (`▾` junto a `+ Chat` → "Chats nuevos con worktree propio"): crea la rama `tonycode/chat-N-xxxx` en `~/.tonycode/worktrees/<proyecto>/`.
 - **PR del worktree:** botón `PR` en chats con rama propia: subir la rama y crear el PR (`gh pr create --fill`), ver su estado (abierto, mergeado), abrirlo en el navegador y **Limpiar worktree y rama** cuando ya terminaste.
@@ -67,6 +69,7 @@ Flujo: haz cambios donde quieras, `git push` a master, y la app se actualiza sol
 | Cmd+T | Nuevo chat en el proyecto actual |
 | Cmd+1 … Cmd+9 | Ir al chat 1 a 9 del proyecto actual |
 | Cmd+Shift+[ / ] | Chat anterior / siguiente |
+| Ctrl+` o Cmd+J | Terminal general (panel abajo) para comandos rápidos |
 | Cmd+F | Buscar en la conversación: panel con resultados legibles (clic para ver el mensaje completo y copiarlo; Esc cierra) |
 | Cmd+C | Copiar la selección |
 | Cmd+clic | Abrir un link en el navegador o un archivo en el editor |

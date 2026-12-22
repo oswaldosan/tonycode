@@ -180,6 +180,7 @@ enum Act {
     SetCursor(String),
     SelectBot(String),
     CreateBot,
+    EditBot(String),
     SetBotAccount(String, String),
     ToggleBotApprove(String),
     RestartBot(String),
@@ -203,6 +204,8 @@ fn initials(name: &str) -> String {
 }
 
 struct NewBot {
+    /// Some(id) cuando se edita un bot existente.
+    editing: Option<String>,
     name: String,
     account: String,
     projects: Vec<String>,
@@ -243,6 +246,11 @@ pub struct App {
     gh_hosts: Vec<ssh::GhHost>,
     last_scan: Instant,
     term_input: Vec<egui::Event>,
+    /// Terminal rápida (panel de abajo, Ctrl+` o Cmd+J): un shell general, aparte de los chats.
+    quick: Option<Term>,
+    quick_open: bool,
+    /// El teclado va a la terminal rápida (se activa al hacer clic en ella).
+    quick_focus: bool,
     bot: Option<String>,
     new_bot: Option<NewBot>,
     /// Íconos cargados / detectados.
@@ -306,6 +314,9 @@ impl App {
             gh_hosts: ssh::github_hosts(),
             last_scan: Instant::now(),
             term_input: Vec::new(),
+            quick: None,
+            quick_open: false,
+            quick_focus: false,
             bot: None,
             new_bot: None,
             icons: Default::default(),
@@ -820,9 +831,129 @@ impl App {
         }
     }
 
+    /// Carpeta "actual" para la terminal rápida: la del chat o bot que se ve, o la del proyecto.
+    fn current_dir(&self) -> PathBuf {
+        if let Some(b) = self.bot.as_ref().and_then(|b| self.cfg.bot(b)) {
+            return b.dir();
+        }
+        if let Some((p, c)) = self.chat.as_ref().and_then(|c| self.cfg.find_chat(c)) {
+            return Self::chat_cwd(p, c);
+        }
+        if let Some(p) = self.project.as_ref().and_then(|p| self.cfg.project(p)) {
+            return config::expand(&p.path);
+        }
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    fn toggle_quick(&mut self, ctx: &egui::Context) {
+        self.quick_open = !self.quick_open;
+        self.quick_focus = self.quick_open;
+        if self.quick_open && self.quick.as_ref().map(|t| !t.is_alive()).unwrap_or(true) {
+            self.start_quick(false, ctx);
+        }
+        if self.quick_open {
+            ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
+    }
+
+    fn start_quick(&mut self, fresh: bool, ctx: &egui::Context) {
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let cwd = self.current_dir();
+        match Term::open("tonycode-quick-terminal", &sh, &["-l".to_string()], &cwd, &[], fresh, ctx.clone()) {
+            Ok(t) => self.quick = Some(t),
+            Err(e) => {
+                crate::log::log(format!("terminal rápida: {e}"));
+                self.toast(trf!("No se pudo abrir la terminal: {e}", "Could not open the terminal: {e}"));
+                self.quick_open = false;
+            }
+        }
+    }
+
+    fn quick_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let here = self.current_dir();
+        let mut close = false;
+        let mut restart = false;
+        let mut cd = false;
+        egui::TopBottomPanel::bottom("quick_terminal")
+            .resizable(true)
+            .default_height(240.0)
+            .height_range(120.0..=900.0)
+            .frame(Frame::new().fill(term::bg()).stroke(egui::Stroke::new(1.0_f32, LINE)))
+            .show_inside(ui, |ui| {
+                Frame::new().fill(HEAD).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let col = if self.quick_focus { TEXT } else { MUTED };
+                        ui.label(RichText::new(tr("Terminal", "Terminal")).small().strong().color(col));
+                        ui.label(RichText::new(tr("Ctrl+` o Cmd+J", "Ctrl+` or Cmd+J")).small().color(DIM));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text(tr("Ocultar (sigue corriendo)", "Hide (keeps running)")).clicked() {
+                                close = true;
+                            }
+                            if ui.small_button("↻").on_hover_text(tr("Reiniciar", "Restart")).clicked() {
+                                restart = true;
+                            }
+                            if ui.small_button(tr("Ir a la carpeta actual", "Go to current folder")).on_hover_text(config::short(&here)).clicked() {
+                                cd = true;
+                            }
+                        });
+                    });
+                });
+                let quick = self.quick_focus;
+                let owns = self.term_owns_keys(ctx) && quick;
+                let input = if quick { std::mem::take(&mut self.term_input) } else { Vec::new() };
+                let style = self.term_style();
+                if let Some(t) = self.quick.as_mut().filter(|t| t.is_alive()) {
+                    let r = t.ui(ui, &style, input, owns);
+                    if owns {
+                        let cur = t.last_cursor.unwrap_or(r.rect);
+                        ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: r.rect, cursor_rect: cur }));
+                    }
+                    if r.clicked() {
+                        self.quick_focus = true;
+                        ctx.memory_mut(|m| {
+                            if let Some(f) = m.focused() {
+                                m.surrender_focus(f);
+                            }
+                        });
+                    }
+                } else {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(tr("La terminal se cerró.", "The terminal closed.")).color(MUTED));
+                        if ui.button(tr("Abrir de nuevo", "Open again")).clicked() {
+                            restart = true;
+                        }
+                    });
+                }
+            });
+        if cd {
+            if let Some(t) = self.quick.as_mut() {
+                let p = here.to_string_lossy().replace('\'', "'\\''");
+                t.write(format!("cd '{p}'\r").as_bytes());
+            }
+            self.quick_focus = true;
+        }
+        if restart {
+            if let Some(t) = self.quick.as_mut() {
+                t.kill();
+            }
+            self.start_quick(true, ctx);
+            self.quick_focus = true;
+        }
+        if close {
+            self.quick_open = false;
+            self.quick_focus = false;
+        }
+    }
+
     /// El teclado va a la terminal si hay chat activo y ningún campo de texto tiene el foco.
     fn term_owns_keys(&self, ctx: &egui::Context) -> bool {
-        (self.chat.is_some() || self.bot.is_some())
+        (self.chat.is_some() || self.bot.is_some() || (self.quick_open && self.quick_focus))
             && !self.pal
             && self.new_bot.is_none()
             && self.rename.is_none()
@@ -1028,6 +1159,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Minus)) {
             acts.push(Act::SetTermSize(self.cfg.term_size - 1.0));
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick) || i.consume_key(Modifiers::COMMAND, Key::J)) {
+            self.toggle_quick(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             let key = self.active_key();
@@ -1681,8 +1815,45 @@ impl App {
                     self.start_bot(&id, ctx);
                 }
             }
+            Act::EditBot(id) => {
+                if let Some(b) = self.cfg.bots.iter().find(|b| b.id == id) {
+                    self.new_bot = Some(NewBot {
+                        editing: Some(id.clone()),
+                        name: b.name.clone(),
+                        account: b.account.clone(),
+                        projects: b.projects.clone(),
+                        worktree: b.use_worktree,
+                        approve: b.allow_approve,
+                    });
+                }
+            }
             Act::CreateBot => {
                 let Some(nb) = self.new_bot.take() else { return };
+                if let Some(id) = nb.editing.clone() {
+                    let Some(b) = self.cfg.bots.iter_mut().find(|b| b.id == id) else { return };
+                    let account_changed = b.account != nb.account;
+                    if !nb.name.trim().is_empty() {
+                        b.name = nb.name.trim().into();
+                    }
+                    b.account = nb.account;
+                    b.projects = nb.projects;
+                    b.use_worktree = nb.worktree;
+                    b.allow_approve = nb.approve;
+                    let bot = b.clone();
+                    self.cfg.save();
+                    // Reescribe su CLAUDE.md con la lista nueva. `./tc projects` y `./tc delegate`
+                    // leen la configuración en el momento, así que el cambio aplica ya.
+                    if let Err(e) = bots::prepare(&self.cfg, &bot) {
+                        crate::log::log(format!("editar bot: {e}"));
+                    }
+                    let n = self.cfg.bot_projects(&bot).len();
+                    self.toast(if account_changed {
+                        trf!("Bot actualizado ({n} proyectos). Reinícialo para usar la cuenta nueva.", "Bot updated ({n} projects). Restart it to use the new account.")
+                    } else {
+                        trf!("Bot actualizado: ya puede delegar a {n} proyectos.", "Bot updated: it can now delegate to {n} projects.")
+                    });
+                    return;
+                }
                 let id = uuid::Uuid::new_v4().to_string();
                 self.cfg.bots.push(config::Bot {
                     id: id.clone(),
@@ -1932,6 +2103,7 @@ impl App {
     fn status_bar(&mut self, ctx: &egui::Context) {
         let speaking = self.is_speaking();
         let mut stop_voice = false;
+        let mut toggle_quick = false;
         egui::TopBottomPanel::bottom("status")
             .exact_height(26.0)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(12, 3)).stroke(egui::Stroke::new(1.0_f32, LINE)))
@@ -1962,6 +2134,10 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lbl = RichText::new(tr("Terminal", "Terminal")).small().color(if self.quick_open { TEXT } else { MUTED });
+                        if ui.add(egui::Button::new(lbl).small().selected(self.quick_open)).on_hover_text(tr("Terminal general (Ctrl+` o Cmd+J)", "General terminal (Ctrl+` or Cmd+J)")).clicked() {
+                            toggle_quick = true;
+                        }
                         let acct = match self.bot.as_ref().and_then(|b| self.cfg.bot(b)) {
                             Some(b) => b.account.clone(),
                             None => self
@@ -2011,6 +2187,9 @@ impl App {
             });
         if stop_voice {
             self.stop_speaking();
+        }
+        if toggle_quick {
+            self.toggle_quick(ctx);
         }
     }
 
@@ -2094,6 +2273,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("+ bot").clicked() {
                             self.new_bot = Some(NewBot {
+                                editing: None,
                                 name: String::new(),
                                 account: self.cfg.default_account.clone(),
                                 projects: vec![],
@@ -2126,6 +2306,11 @@ impl App {
                             acts.push(Act::SelectBot(b.id.clone()));
                         }
                         r.context_menu(|ui| {
+                            if ui.button(tr("Editar bot (proyectos, nombre...)", "Edit bot (projects, name...)")).clicked() {
+                                acts.push(Act::EditBot(b.id.clone()));
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             ui.label(RichText::new(tr("Cuenta Claude del bot", "Bot's Claude account")).small().color(MUTED));
                             for a in &self.cfg.accounts {
                                 if ui.radio(b.account == a.name, format!("claude-{}", a.name)).clicked() {
@@ -2404,6 +2589,9 @@ impl App {
 
     fn central(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::CentralPanel::default().frame(Frame::new().fill(term::bg())).show(ctx, |ui| {
+            if self.quick_open {
+                self.quick_panel(ui, ctx);
+            }
             if let Some(bid) = self.bot.clone() {
                 self.bot_view(ui, ctx, &bid, acts);
                 return;
@@ -2620,8 +2808,9 @@ impl App {
             }
         }
         let want = std::mem::take(&mut self.want_focus);
-        let focused = self.term_owns_keys(ctx);
-        let input = std::mem::take(&mut self.term_input);
+        let quick = self.quick_open && self.quick_focus;
+        let focused = self.term_owns_keys(ctx) && !quick;
+        let input = if quick { Vec::new() } else { std::mem::take(&mut self.term_input) };
         let style = self.term_style();
         let rt = self.rt.entry(key.to_string()).or_default();
         match &mut rt.term {
@@ -2646,6 +2835,7 @@ impl App {
                     t.paste(&format!("{txt} "));
                 }
                 if r.clicked() || want {
+                    self.quick_focus = false;
                     ctx.memory_mut(|m| {
                         if let Some(f) = m.focused() {
                             m.surrender_focus(f);
@@ -3033,7 +3223,8 @@ impl App {
         if let Some(nb) = &mut self.new_bot {
             let m = egui::Modal::new(egui::Id::new("new_bot")).show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(RichText::new(tr("Nuevo bot líder", "New lead bot")).strong().size(16.0));
+                let title = if nb.editing.is_some() { tr("Editar bot", "Edit bot") } else { tr("Nuevo bot líder", "New lead bot") };
+                ui.label(RichText::new(title).strong().size(16.0));
                 ui.add_space(6.0);
                 ui.label(RichText::new(tr("Nombre", "Name")).small().color(MUTED));
                 ui.add(egui::TextEdit::singleline(&mut nb.name).hint_text("Aceable Bot").desired_width(f32::INFINITY));
@@ -3075,7 +3266,8 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new(tr("Crear bot", "Create bot")).strong()).clicked() {
+                    let ok = if nb.editing.is_some() { tr("Guardar", "Save") } else { tr("Crear bot", "Create bot") };
+                    if ui.button(RichText::new(ok).strong()).clicked() {
                         nb_create = true;
                     }
                     if ui.button(tr("Cancelar", "Cancel")).clicked() {
